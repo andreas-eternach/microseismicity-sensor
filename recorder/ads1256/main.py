@@ -9,7 +9,22 @@ import sys
 #   ADS1256 DOUT  -> GP4   (PIN_MISO)
 #   ADS1256 CS    -> GP5   (PIN_CS)
 #   ADS1256 DRDY  -> GP6   (PIN_DRDY)
-#   ADS1256 RESET -> GP7   (PIN_RST)
+#   ADS1256 RESET -> GP7   (PIN_RST, am Modul als PDWN beschriftet)
+#
+# Spannungsversorgung / Stabilisierung (Modul mit AMS1117 fuer DVDD 3,3 V):
+#
+#   Pico VBUS (5 V, verrauscht)
+#       |
+#       +--[ Ferritperle oder 10 Ohm ]--+------------+------------+---> Modul 5V
+#                                       |            |            |
+#                                    100 uF        10 uF       100 nF
+#                                       |            |            |
+#   Pico GND ---------------------------+------------+------------+---> Modul GND
+#
+#   - Kondensatoren moeglichst nah am 5V/GND-Anschluss des Moduls.
+#   - Optional statt RC-Filter: rauscharmer LDO (z. B. LP5907) zwischen VBUS und Modul.
+#   - Pico-GND und Modul-GND muessen verbunden sein (gemeinsame Masse).
+#   - DOUT/DRDY sind 3,3-V-Pegel (AMS1117 auf dem Modul), direkt an den Pico.
 #
 # Zusätzlich:
 #   AIN0 wird gegen AINCOM gemessen (Single-Ended).

@@ -200,6 +200,7 @@
 
     <div class="tabs">
       <button id="mainTabButton" class="tab-button active" type="button">Haupttab</button>
+      <button id="rawTabButton" class="tab-button" type="button">Rohdaten</button>
       <button id="testDataTabButton" class="tab-button" type="button">Testdaten</button>
     </div>
 
@@ -245,6 +246,22 @@
         </div>
       </div>
     </div>
+    </section>
+
+    <section id="rawTab" class="tab-content hidden">
+      <div class="toolbar">
+        <button id="rawZoomInBtn" class="secondary" type="button">Zoom +</button>
+        <button id="rawZoomOutBtn" class="secondary" type="button">Zoom −</button>
+        <button id="rawAutoscaleBtn" class="secondary" type="button">Autoskalierung / Zurücksetzen</button>
+        <span>Rechteck ziehen oder Mausrad zum Zoomen, Doppelklick = Autoskalierung</span>
+      </div>
+      <div class="panel">
+        <canvas id="rawCanvas" width="1000" height="420"></canvas>
+        <div class="meta">
+          <span>Samples: <strong id="rawSampleCount">0</strong></span>
+          <span>Hover: <strong id="rawHoverInfo">-</strong></span>
+        </div>
+      </div>
     </section>
 
     <div class="tab-content hidden" id="testDataTab">
@@ -962,15 +979,259 @@
     const mainTabButton = document.getElementById('mainTabButton');
     const testDataTabButton = document.getElementById('testDataTabButton');
 
+    const rawTab = document.getElementById('rawTab');
+    const rawTabButton = document.getElementById('rawTabButton');
+    const rawCanvas = document.getElementById('rawCanvas');
+    const rawCtx = rawCanvas.getContext('2d');
+    const rawHoverInfoEl = document.getElementById('rawHoverInfo');
+    const RAW_PAD = { left: 70, right: 20, top: 20, bottom: 36 };
+    let rawView = { xMin: 0, xMax: 1, yMin: 0, yMax: 1 };
+    let rawCrosshair = null;
+    let rawDrag = null;
+
+    function rawAutoscale() {
+      const n = collectedSamples.length;
+      let min = Infinity;
+      let max = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const v = Number(collectedSamples[i]);
+        if (!Number.isFinite(v)) continue;
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      if (!Number.isFinite(min)) { min = -1; max = 1; }
+      if (min === max) { min -= 1; max += 1; }
+      const margin = (max - min) * 0.05;
+      rawView = { xMin: 0, xMax: Math.max(1, n - 1), yMin: min - margin, yMax: max + margin };
+      rawCrosshair = null;
+      renderRaw();
+    }
+
+    function rawGeometry() {
+      return {
+        w: rawCanvas.width - RAW_PAD.left - RAW_PAD.right,
+        h: rawCanvas.height - RAW_PAD.top - RAW_PAD.bottom
+      };
+    }
+
+    function rawToPixel(x, y) {
+      const { w, h } = rawGeometry();
+      return {
+        px: RAW_PAD.left + (x - rawView.xMin) / (rawView.xMax - rawView.xMin) * w,
+        py: RAW_PAD.top + (1 - (y - rawView.yMin) / (rawView.yMax - rawView.yMin)) * h
+      };
+    }
+
+    function rawFromPixel(px, py) {
+      const { w, h } = rawGeometry();
+      return {
+        x: rawView.xMin + (px - RAW_PAD.left) / w * (rawView.xMax - rawView.xMin),
+        y: rawView.yMin + (1 - (py - RAW_PAD.top) / h) * (rawView.yMax - rawView.yMin)
+      };
+    }
+
+    function rawInsideGraph(p) {
+      const { w, h } = rawGeometry();
+      return p.x >= RAW_PAD.left && p.x <= RAW_PAD.left + w && p.y >= RAW_PAD.top && p.y <= RAW_PAD.top + h;
+    }
+
+    function rawPoint(event) {
+      const rect = rawCanvas.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) * (rawCanvas.width / rect.width),
+        y: (event.clientY - rect.top) * (rawCanvas.height / rect.height)
+      };
+    }
+
+    function renderRaw() {
+      const W = rawCanvas.width;
+      const H = rawCanvas.height;
+      const { w, h } = rawGeometry();
+      const n = collectedSamples.length;
+      rawCtx.fillStyle = '#0f172a';
+      rawCtx.fillRect(0, 0, W, H);
+      document.getElementById('rawSampleCount').textContent = String(n);
+
+      rawCtx.font = '12px Arial';
+      rawCtx.fillStyle = '#cbd5e1';
+      rawCtx.strokeStyle = 'rgba(148,163,184,0.2)';
+      for (let i = 0; i <= 5; i++) {
+        const y = rawView.yMin + (rawView.yMax - rawView.yMin) * i / 5;
+        const py = RAW_PAD.top + (1 - i / 5) * h;
+        rawCtx.beginPath();
+        rawCtx.moveTo(RAW_PAD.left, py);
+        rawCtx.lineTo(RAW_PAD.left + w, py);
+        rawCtx.stroke();
+        rawCtx.fillText(y.toFixed(Math.abs(y) < 10 ? 2 : 0), 6, py + 4);
+        const x = rawView.xMin + (rawView.xMax - rawView.xMin) * i / 5;
+        const px = RAW_PAD.left + (i / 5) * w;
+        rawCtx.fillText(`${(x / SAMPLE_RATE_HZ).toFixed(2)} s`, Math.min(px, W - 60), H - 10);
+      }
+
+      rawCtx.save();
+      rawCtx.beginPath();
+      rawCtx.rect(RAW_PAD.left, RAW_PAD.top, w, h);
+      rawCtx.clip();
+      rawCtx.strokeStyle = '#38bdf8';
+      rawCtx.lineWidth = 1;
+      rawCtx.beginPath();
+      const i0 = Math.max(0, Math.floor(rawView.xMin) - 1);
+      const i1 = Math.min(n - 1, Math.ceil(rawView.xMax) + 1);
+      const visible = i1 - i0 + 1;
+      if (visible > 0) {
+        if (visible <= w * 2) {
+          for (let i = i0; i <= i1; i++) {
+            const { px, py } = rawToPixel(i, Number(collectedSamples[i]));
+            if (i === i0) rawCtx.moveTo(px, py); else rawCtx.lineTo(px, py);
+          }
+        } else {
+          // Min/Max-Dezimierung pro Pixelspalte
+          const perPx = visible / w;
+          for (let c = 0; c < w; c++) {
+            const a = i0 + Math.floor(c * perPx);
+            const b = Math.min(i1, i0 + Math.floor((c + 1) * perPx));
+            let lo = Infinity;
+            let hi = -Infinity;
+            for (let i = a; i <= b; i++) {
+              const v = Number(collectedSamples[i]);
+              if (v < lo) lo = v;
+              if (v > hi) hi = v;
+            }
+            const px = RAW_PAD.left + c + 0.5;
+            rawCtx.moveTo(px, rawToPixel(0, lo).py);
+            rawCtx.lineTo(px, rawToPixel(0, hi).py);
+          }
+        }
+        rawCtx.stroke();
+        if (w / Math.max(1, rawView.xMax - rawView.xMin) > 6) {
+          rawCtx.fillStyle = '#38bdf8';
+          for (let i = i0; i <= i1; i++) {
+            const { px, py } = rawToPixel(i, Number(collectedSamples[i]));
+            rawCtx.fillRect(px - 1.5, py - 1.5, 3, 3);
+          }
+        }
+      }
+      rawCtx.restore();
+
+      rawCtx.strokeStyle = 'rgba(148,163,184,0.5)';
+      rawCtx.strokeRect(RAW_PAD.left, RAW_PAD.top, w, h);
+
+      if (rawDrag) {
+        const x = Math.min(rawDrag.start.x, rawDrag.current.x);
+        const y = Math.min(rawDrag.start.y, rawDrag.current.y);
+        rawCtx.fillStyle = 'rgba(96,165,250,0.16)';
+        rawCtx.fillRect(x, y, Math.abs(rawDrag.current.x - rawDrag.start.x), Math.abs(rawDrag.current.y - rawDrag.start.y));
+        rawCtx.strokeStyle = 'rgba(96,165,250,0.95)';
+        rawCtx.setLineDash([6, 4]);
+        rawCtx.strokeRect(x, y, Math.abs(rawDrag.current.x - rawDrag.start.x), Math.abs(rawDrag.current.y - rawDrag.start.y));
+        rawCtx.setLineDash([]);
+      } else if (rawCrosshair && rawInsideGraph(rawCrosshair)) {
+        rawCtx.strokeStyle = 'rgba(255,255,255,0.75)';
+        rawCtx.setLineDash([5, 4]);
+        rawCtx.beginPath();
+        rawCtx.moveTo(rawCrosshair.x, RAW_PAD.top);
+        rawCtx.lineTo(rawCrosshair.x, RAW_PAD.top + h);
+        rawCtx.moveTo(RAW_PAD.left, rawCrosshair.y);
+        rawCtx.lineTo(RAW_PAD.left + w, rawCrosshair.y);
+        rawCtx.stroke();
+        rawCtx.setLineDash([]);
+      }
+    }
+
+    function rawZoom(cx, cy, factor) {
+      const xr = (rawView.xMax - rawView.xMin) * factor;
+      const yr = (rawView.yMax - rawView.yMin) * factor;
+      const fx = (cx - rawView.xMin) / (rawView.xMax - rawView.xMin);
+      const fy = (cy - rawView.yMin) / (rawView.yMax - rawView.yMin);
+      if (xr < 2) return;
+      rawView = {
+        xMin: cx - fx * xr, xMax: cx + (1 - fx) * xr,
+        yMin: cy - fy * yr, yMax: cy + (1 - fy) * yr
+      };
+      renderRaw();
+    }
+
+    function rawCenter() {
+      return { x: (rawView.xMin + rawView.xMax) / 2, y: (rawView.yMin + rawView.yMax) / 2 };
+    }
+
+    rawCanvas.addEventListener('mousedown', event => {
+      if (event.button !== 0) return;
+      const p = rawPoint(event);
+      if (!rawInsideGraph(p)) return;
+      rawDrag = { start: p, current: p };
+      rawCrosshair = null;
+    });
+
+    rawCanvas.addEventListener('mousemove', event => {
+      const p = rawPoint(event);
+      if (rawDrag) {
+        rawDrag.current = p;
+      } else {
+        rawCrosshair = p;
+        if (rawInsideGraph(p)) {
+          const d = rawFromPixel(p.x, p.y);
+          const idx = Math.max(0, Math.min(collectedSamples.length - 1, Math.round(d.x)));
+          rawHoverInfoEl.textContent = collectedSamples.length
+            ? `#${idx} | ${(idx / SAMPLE_RATE_HZ).toFixed(3)} s | ${collectedSamples[idx]}`
+            : '-';
+        } else {
+          rawHoverInfoEl.textContent = '-';
+        }
+      }
+      renderRaw();
+    });
+
+    window.addEventListener('mouseup', event => {
+      if (!rawDrag || event.button !== 0) return;
+      const a = rawDrag.start;
+      const b = rawDrag.current;
+      rawDrag = null;
+      if (Math.abs(a.x - b.x) > 8 && Math.abs(a.y - b.y) > 8) {
+        const p1 = rawFromPixel(Math.min(a.x, b.x), Math.max(a.y, b.y));
+        const p2 = rawFromPixel(Math.max(a.x, b.x), Math.min(a.y, b.y));
+        if (p2.x - p1.x >= 2) rawView = { xMin: p1.x, xMax: p2.x, yMin: p1.y, yMax: p2.y };
+      }
+      renderRaw();
+    });
+
+    rawCanvas.addEventListener('mouseleave', () => {
+      rawCrosshair = null;
+      rawHoverInfoEl.textContent = '-';
+      if (!rawDrag) renderRaw();
+    });
+
+    rawCanvas.addEventListener('dblclick', rawAutoscale);
+    rawCanvas.addEventListener('wheel', event => {
+      event.preventDefault();
+      const p = rawPoint(event);
+      if (!rawInsideGraph(p)) return;
+      const d = rawFromPixel(p.x, p.y);
+      rawZoom(d.x, d.y, event.deltaY < 0 ? 0.8 : 1.25);
+    }, { passive: false });
+
+    document.getElementById('rawZoomInBtn').addEventListener('click', () => {
+      const c = rawCenter();
+      rawZoom(c.x, c.y, 0.5);
+    });
+    document.getElementById('rawZoomOutBtn').addEventListener('click', () => {
+      const c = rawCenter();
+      rawZoom(c.x, c.y, 2);
+    });
+    document.getElementById('rawAutoscaleBtn').addEventListener('click', rawAutoscale);
+
     function activateTab(tabName) {
-      const showMain = tabName === 'main';
-      mainTab.classList.toggle('hidden', !showMain);
-      testDataTab.classList.toggle('hidden', showMain);
-      mainTabButton.classList.toggle('active', showMain);
-      testDataTabButton.classList.toggle('active', !showMain);
+      mainTab.classList.toggle('hidden', tabName !== 'main');
+      rawTab.classList.toggle('hidden', tabName !== 'raw');
+      testDataTab.classList.toggle('hidden', tabName !== 'test');
+      mainTabButton.classList.toggle('active', tabName === 'main');
+      rawTabButton.classList.toggle('active', tabName === 'raw');
+      testDataTabButton.classList.toggle('active', tabName === 'test');
+      if (tabName === 'raw') rawAutoscale();
     }
 
     mainTabButton.addEventListener('click', () => activateTab('main'));
+    rawTabButton.addEventListener('click', () => activateTab('raw'));
     testDataTabButton.addEventListener('click', () => activateTab('test'));
 
     const testComponentList = document.getElementById('testComponentList');
