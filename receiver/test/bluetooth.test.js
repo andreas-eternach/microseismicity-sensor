@@ -72,13 +72,22 @@ function createDevice() {
   const device = new EventTarget();
   const characteristic = new EventTarget();
   characteristic.startNotifications = async () => characteristic;
+  const controlCharacteristic = {
+    writes: [],
+    async writeValueWithResponse(value) {
+      this.writes.push(Array.from(value));
+    }
+  };
   device.characteristic = characteristic;
+  device.controlCharacteristic = controlCharacteristic;
   device.name = 'test device';
   device.gatt = {
     connected: false,
     async connect() { this.connected = true; return this; },
     async getPrimaryService() {
-      return { getCharacteristic: async () => characteristic };
+      return {
+        getCharacteristic: async uuid => uuid.includes('4fafc203') ? controlCharacteristic : characteristic
+      };
     }
   };
   device.disconnect = () => {
@@ -97,6 +106,8 @@ test('disconnect ends capture and permits reconnect without losing collected sam
   assert.equal(element('windowSize').textContent, '1024');
   await click('connectBtn');
   assert.equal(element('captureBtn').disabled, false);
+  assert.equal(element('inputPairSelect').disabled, false);
+  assert.equal(element('switchInputPairBtn').disabled, false);
   await click('captureBtn');
   device.characteristic.value = new DataView(Uint8Array.from([0xaa, 0x55, 0, 0, 1, 0, 123, 0]).buffer);
   device.characteristic.dispatchEvent(new Event('characteristicvaluechanged'));
@@ -104,6 +115,8 @@ test('disconnect ends capture and permits reconnect without losing collected sam
 
   assert.equal(element('connectBtn').disabled, false);
   assert.equal(element('captureBtn').disabled, true);
+  assert.equal(element('inputPairSelect').disabled, true);
+  assert.equal(element('switchInputPairBtn').disabled, true);
   assert.equal(element('saveBtn').disabled, false);
   assert.equal(element('sampleCount').textContent, 1);
   assert.match(element('status').textContent, /Verbindung getrennt/);
@@ -117,6 +130,21 @@ test('disconnect ends capture and permits reconnect without losing collected sam
   device.disconnect();
   assert.equal(element('connectBtn').disabled, false);
   assert.equal(element('captureBtn').disabled, true);
+});
+
+test('switches the ADS1115 input pair through the control characteristic', async () => {
+  const device = createDevice();
+  const { document } = createApp(device);
+  const element = id => document.getElementById(id);
+
+  await element('connectBtn').handlers.click[0]();
+  element('inputPairSelect').value = 'AIN0-AIN1';
+  await element('switchInputPairBtn').handlers.click[0]();
+  element('inputPairSelect').value = 'AIN2-AIN3';
+  await element('switchInputPairBtn').handlers.click[0]();
+
+  assert.match(element('status').textContent, /AIN2-AIN3 gesendet/);
+  assert.deepEqual(device.controlCharacteristic.writes, [[1], [0]]);
 });
 
 test('disconnect during setup does not leave the UI connected', async () => {

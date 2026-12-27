@@ -66,6 +66,18 @@ if IRQ_CENTRAL_DISCONNECT is None:
         else 2
     )
 
+IRQ_GATTS_WRITE = (
+    getattr(bluetooth, "IRQ_GATTS_WRITE", None)
+    if bluetooth
+    else None
+)
+if IRQ_GATTS_WRITE is None:
+    IRQ_GATTS_WRITE = (
+        getattr(bluetooth, "_IRQ_GATTS_WRITE", 3)
+        if bluetooth
+        else 3
+    )
+
 # ADS1115 register config (same as original script)
 ADS1115_ADDR = 0x48
 REG_CONVERSION = 0x00
@@ -74,13 +86,21 @@ REG_LO_THRESH = 0x02
 REG_HI_THRESH = 0x03
 PGA_256 = 0x05
 DR_860 = 0x07
-ADS1115_CFG = (1 << 15) | (0x03 << 12) | (PGA_256 << 9) | (DR_860 << 5) | 0x03
+MUX_AIN0_AIN1 = 0x00
+MUX_AIN2_AIN3 = 0x03
+ADS1115_CFG = (1 << 15) | (MUX_AIN2_AIN3 << 12) | (PGA_256 << 9) | (DR_860 << 5) | 0x03
 # Enable comparator queue and latch for ALERT/RDY polling (active low, latched until conversion register read).
 ADS1115_CFG_RDY = (ADS1115_CFG & ~0x03) | (1 << 2)
 FSR_VOLT = 0.256
 LSB_PER_VOLT = 32768 / FSR_VOLT
 ALERT_RDY_PIN = 6
 RDY_WAIT_TIMEOUT_US = int((2_000_000 / SAMPLE_RATE_HZ) + 200)
+
+
+def _ads1115_config_for_mux(mux):
+    if mux not in (MUX_AIN0_AIN1, MUX_AIN2_AIN3):
+        raise ValueError("Unsupported ADS1115 differential input pair")
+    return (ADS1115_CFG_RDY & ~0x7000) | (mux << 12)
 
 
 def _configure_alert_rdy(i2c):
@@ -213,6 +233,12 @@ class BleChunkedStream:
         self.seq = 0
         self.packet_count = 0
         self.sample_count = 0
+        self.ctrl_handle = None
+        self.requested_mux = None
+        self.last_connect_time = 0
+        self.last_disconnect_time = 0
+        self.connection_lost_time = None
+        self.dirty_disconnect = False
 
     def start(self):
         if bluetooth is None or aioble is None:
@@ -240,6 +266,7 @@ class BleChunkedStream:
         )
         aioble.register_services(self.service)
         self.value_handle = self._resolve_value_handle(self.characteristic)
+        self.ctrl_handle = self._resolve_value_handle(self.ctrl)
         self.advertise()
 
     def _create_characteristic(self, service, uuid, **kwargs):
@@ -295,21 +322,68 @@ class BleChunkedStream:
                 return value
         return None
 
+    def _reset_ble_state(self):
+        """Clean up BLE stack state after dirty disconnect."""
+        # Clear cached handles and connections
+        self.conn_handle = None
+        self.value_handle = None
+        # Try to trigger garbage collection to free BLE internal structures
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+
     def _irq(self, event, data):
         if event == IRQ_CENTRAL_CONNECT:
             self.connected = True
+            self.last_connect_time = time.ticks_ms()
+            self.connection_lost_time = None
+            self.dirty_disconnect = False
             if isinstance(data, tuple) and len(data) >= 1:
                 self.conn_handle = data[0]
             elif isinstance(data, list) and len(data) >= 1:
                 self.conn_handle = data[0]
+            print("BLE: Client connected (handle={})".format(self.conn_handle))
         elif event == IRQ_CENTRAL_DISCONNECT:
             self.connected = False
+            self.last_disconnect_time = time.ticks_ms()
+            self.connection_lost_time = time.ticks_ms()
+            old_handle = self.conn_handle
             self.conn_handle = None
+            self.dirty_disconnect = True
+            print("BLE: Client disconnected (was handle={})".format(old_handle))
+            # Clean up BLE stack state more aggressively
+            self._reset_ble_state()
             # Re-advertise immediately so a client can reconnect later without a reboot.
             try:
                 self.advertise()
-            except Exception:
-                pass
+            except Exception as exc:
+                print("BLE: Re-advertise failed:", exc)
+        elif event == IRQ_GATTS_WRITE and self.ctrl_handle is not None:
+            if not isinstance(data, (tuple, list)) or len(data) < 2:
+                print("Invalid BLE input-pair write event:", data)
+                return
+            if data[1] != self.ctrl_handle:
+                return
+
+            try:
+                command = bytes(self.ble.gatts_read(self.ctrl_handle))
+            except Exception as exc:
+                print("BLE input-pair command read failed:", exc)
+                return
+
+            if command == b"\x00":
+                self.requested_mux = MUX_AIN2_AIN3
+            elif command == b"\x01":
+                self.requested_mux = MUX_AIN0_AIN1
+            else:
+                print("Invalid BLE input-pair command:", command)
+
+    def take_requested_mux(self):
+        mux = self.requested_mux
+        self.requested_mux = None
+        return mux
 
     def _build_packet(self, samples):
         packet = bytearray()
@@ -338,8 +412,14 @@ class BleChunkedStream:
         return sent
 
     def _notify_packet(self, packet):
-        if self.characteristic is None:
+        if self.characteristic is None or self.conn_handle is None:
             return False
+
+        # Check if connection was recently lost (dirty disconnect)
+        if self.connection_lost_time is not None:
+            time_since_lost = time.ticks_diff(time.ticks_ms(), self.connection_lost_time)
+            if time_since_lost < 100:  # Still in recovery window
+                return False
 
         try:
             # Newer aioble variants accept payload directly.
@@ -353,7 +433,11 @@ class BleChunkedStream:
             if self.conn_handle is not None:
                 self.characteristic.notify(self.conn_handle, packet)
                 return True
-        except Exception:
+        except Exception as exc:
+            # If notify fails on a "connected" handle, it might be a stale connection
+            if self.dirty_disconnect:
+                print("BLE: Notify failed on dirty disconnect, clearing handle")
+                self.conn_handle = None
             pass
 
         # Final fallback to low-level BLE notification.
@@ -371,12 +455,17 @@ class BleChunkedStream:
         try:
             gatts_notify(self.conn_handle, self.value_handle, packet)
             return True
-        except Exception:
+        except Exception as exc:
+            if self.dirty_disconnect:
+                print("BLE: Low-level notify failed, clearing state")
+                self.conn_handle = None
+                self.value_handle = None
             return False
 
 
 def _sender_worker(stream, pending_chunks, queue_lock):
     """Runs on the second core and sends queued BLE chunks."""
+    consecutive_failures = 0
     while True:
         chunk = None
         queue_lock.acquire()
@@ -388,14 +477,28 @@ def _sender_worker(stream, pending_chunks, queue_lock):
 
         if chunk is None:
             time.sleep_ms(1)
+            # Reset failure counter during idle periods
+            consecutive_failures = 0
             continue
 
         try:
-            stream.send_samples(chunk)
+            sent = stream.send_samples(chunk)
+            if sent > 0:
+                consecutive_failures = 0
+            else:
+                # Failed to send (likely not connected)
+                consecutive_failures += 1
+                time.sleep_ms(10)
         except Exception as exc:
             # Keep sender thread alive even if one notify path fails.
-            print("BLE sender error:", exc)
-            time.sleep_ms(20)
+            consecutive_failures += 1
+            if consecutive_failures <= 5:  # Only print first few errors
+                print("BLE sender error:", exc)
+            # Back off slightly on repeated failures
+            if consecutive_failures > 10:
+                time.sleep_ms(50)
+            else:
+                time.sleep_ms(20)
 
 
 def main():
@@ -433,8 +536,42 @@ def main():
     missed_rdy = 0
     consecutive_missed = 0
     loop_count = 0
+    input_mux = MUX_AIN2_AIN3
+    last_ble_check_ms = time.ticks_ms()
 
     while True:
+        # Periodically check BLE connection health
+        now_ms = time.ticks_ms()
+        if time.ticks_diff(now_ms, last_ble_check_ms) >= 5000:  # Every 5 seconds
+            last_ble_check_ms = now_ms
+            # Clear dirty disconnect flag after recovery window
+            if stream.dirty_disconnect and stream.connection_lost_time is not None:
+                time_since_lost = time.ticks_diff(now_ms, stream.connection_lost_time)
+                if time_since_lost >= 500:  # 500ms recovery window
+                    stream.dirty_disconnect = False
+                    stream.connection_lost_time = None
+                    if not stream.connected:
+                        print("BLE: Recovery complete, ready for new connection")
+        
+        requested_mux = stream.take_requested_mux()
+        if requested_mux is not None:
+            if i2c is None:
+                print("Input-pair command ignored: ADS1115 unavailable.")
+            elif requested_mux != input_mux:
+                config = _ads1115_config_for_mux(requested_mux)
+                i2c.writeto_mem(
+                    ADS1115_ADDR,
+                    REG_CONFIG,
+                    bytes([(config >> 8) & 0xFF, config & 0xFF]),
+                )
+                input_mux = requested_mux
+                print(
+                    "Switched ADS1115 to AIN{}-AIN{}.".format(
+                        0 if input_mux == MUX_AIN0_AIN1 else 2,
+                        1 if input_mux == MUX_AIN0_AIN1 else 3,
+                    )
+                )
+
         if i2c is not None:
             if rdy_pin is not None:
                 if wait_ads1115_ready(rdy_pin, sample_interval_us + 200):

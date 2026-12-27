@@ -243,6 +243,14 @@
     <div class="toolbar">
       <button id="connectBtn">Verbinden</button>
       <button id="captureBtn" class="secondary" disabled>20-Sekunden-Sample starten</button>
+      <label class="input-row" for="inputPairSelect">
+        ADS1115-Eingang
+        <select id="inputPairSelect" disabled>
+          <option value="AIN2-AIN3">AIN2-AIN3</option>
+          <option value="AIN0-AIN1">AIN0-AIN1</option>
+        </select>
+      </label>
+      <button id="switchInputPairBtn" class="secondary" type="button" disabled>Eingang umschalten</button>
       <label class="input-row" for="windowSizeInput">
         Fenstergröße
         <input id="windowSizeInput" type="number" min="128" max="4096" step="16" value="1024" />
@@ -351,6 +359,8 @@
 
     const connectBtn = document.getElementById('connectBtn');
     const captureBtn = document.getElementById('captureBtn');
+    const inputPairSelect = document.getElementById('inputPairSelect');
+    const switchInputPairBtn = document.getElementById('switchInputPairBtn');
     const saveBtn = document.getElementById('saveBtn');
     const loadBtn = document.getElementById('loadBtn');
     const loadFileInput = document.getElementById('loadFileInput');
@@ -390,6 +400,8 @@
     function onGattDisconnected() {
       captureActive = false;
       captureBtn.disabled = true;
+      inputPairSelect.disabled = true;
+      switchInputPairBtn.disabled = true;
       connectBtn.disabled = connecting;
     }
 
@@ -598,17 +610,32 @@
         connectBtn.disabled = true;
         setStatus('Gerät auswählen...');
         await bluetoothReceiver.connect();
-        if (!bluetoothReceiver.characteristic || !bluetoothReceiver.device.gatt.connected) {
+        if (!bluetoothReceiver.characteristic || !bluetoothReceiver.controlCharacteristic || !bluetoothReceiver.device.gatt.connected) {
           if (bluetoothReceiver.characteristic) bluetoothReceiver.handleDisconnect();
           throw new Error('Verbindung während der Einrichtung getrennt.');
         }
         captureBtn.disabled = false;
+        inputPairSelect.disabled = false;
+        switchInputPairBtn.disabled = false;
       } catch (error) {
         const details = error && error.name ? `${error.name}: ${error.message || error}` : `${error}`;
         setStatus(`Verbindung fehlgeschlagen: ${details}`, true);
       } finally {
         connecting = false;
         connectBtn.disabled = Boolean(bluetoothReceiver.characteristic);
+      }
+    }
+
+    async function switchInputPair() {
+      const pair = inputPairSelect.value;
+      switchInputPairBtn.disabled = true;
+      try {
+        await bluetoothReceiver.setInputPair(pair);
+        setStatus(`Umschaltbefehl für ${pair} gesendet.`);
+      } catch (error) {
+        setStatus(`Eingang umschalten fehlgeschlagen: ${error.message || error}`, true);
+      } finally {
+        switchInputPairBtn.disabled = !bluetoothReceiver.controlCharacteristic;
       }
     }
 
@@ -1015,6 +1042,7 @@
     });
 
     connectBtn.addEventListener('click', connectBluetooth);
+    switchInputPairBtn.addEventListener('click', switchInputPair);
     captureBtn.addEventListener('click', captureOneMinute);
     saveBtn.addEventListener('click', saveCapturedData);
 

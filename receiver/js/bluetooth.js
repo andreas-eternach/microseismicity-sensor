@@ -3,6 +3,8 @@
 
   const SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9cfd1bc00';
   const CHARACTERISTIC_UUID = '4fafc202-1fb5-459e-8fcc-c5c9cfd1bc00';
+  const CONTROL_CHARACTERISTIC_UUID = '4fafc203-1fb5-459e-8fcc-c5c9cfd1bc00';
+  const INPUT_PAIR_COMMANDS = Object.freeze({ 'AIN2-AIN3': 0, 'AIN0-AIN1': 1 });
   const PACKET_SAMPLES = 32;
   const PACKET_HEADER_BYTES = 6;
   const FRAME_SYNC = [0xAA, 0x55];
@@ -77,6 +79,7 @@
       this.onDisconnect = onDisconnect;
       this.device = null;
       this.characteristic = null;
+      this.controlCharacteristic = null;
       this.rxBuffer = new Uint8Array(0);
       this.handleCharacteristicNotification = event => this.handleNotification(event);
       this.handleDisconnect = () => {
@@ -84,6 +87,7 @@
           this.characteristic.removeEventListener('characteristicvaluechanged', this.handleCharacteristicNotification);
         }
         this.characteristic = null;
+        this.controlCharacteristic = null;
         this.resetBuffer();
         this.onDisconnect();
         this.onStatus('Verbindung getrennt. Bitte erneut verbinden.', true);
@@ -122,11 +126,31 @@
       await device.gatt.connect();
       const service = await device.gatt.getPrimaryService(SERVICE_UUID);
       const characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+      const controlCharacteristic = await service.getCharacteristic(CONTROL_CHARACTERISTIC_UUID);
       await characteristic.startNotifications();
       if (!device.gatt.connected) throw new Error('Verbindung während der Einrichtung getrennt.');
       this.characteristic = characteristic;
+      this.controlCharacteristic = controlCharacteristic;
       characteristic.addEventListener('characteristicvaluechanged', this.handleCharacteristicNotification);
       this.onStatus(`Verbunden mit ${device.name || 'BLE-Gerät'}`);
+    }
+
+    async setInputPair(pair) {
+      if (!Object.prototype.hasOwnProperty.call(INPUT_PAIR_COMMANDS, pair)) {
+        throw new RangeError(`Unbekanntes ADS1115-Eingangspaar: ${pair}`);
+      }
+      if (!this.controlCharacteristic || !this.device || !this.device.gatt.connected) {
+        throw new Error('Keine verbundene ADS1115-Steuerverbindung.');
+      }
+
+      const command = Uint8Array.of(INPUT_PAIR_COMMANDS[pair]);
+      if (typeof this.controlCharacteristic.writeValueWithResponse === 'function') {
+        await this.controlCharacteristic.writeValueWithResponse(command);
+      } else if (typeof this.controlCharacteristic.writeValue === 'function') {
+        await this.controlCharacteristic.writeValue(command);
+      } else {
+        throw new Error('Das BLE-Steuermerkmal unterstützt keine Schreiboperation.');
+      }
     }
 
     handleNotification(event) {
@@ -160,6 +184,8 @@
   global.BluetoothTools = {
     SERVICE_UUID,
     CHARACTERISTIC_UUID,
+    CONTROL_CHARACTERISTIC_UUID,
+    INPUT_PAIR_COMMANDS,
     PACKET_SAMPLES,
     PACKET_HEADER_BYTES,
     FRAME_SYNC,
