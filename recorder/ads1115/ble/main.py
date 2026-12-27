@@ -70,23 +70,64 @@ if IRQ_CENTRAL_DISCONNECT is None:
 ADS1115_ADDR = 0x48
 REG_CONVERSION = 0x00
 REG_CONFIG = 0x01
+REG_LO_THRESH = 0x02
+REG_HI_THRESH = 0x03
 PGA_256 = 0x05
 DR_860 = 0x07
 ADS1115_CFG = (1 << 15) | (0x03 << 12) | (PGA_256 << 9) | (DR_860 << 5) | 0x03
+# Enable comparator queue and latch for ALERT/RDY polling (active low, latched until conversion register read).
+ADS1115_CFG_RDY = (ADS1115_CFG & ~0x03) | (1 << 2)
 FSR_VOLT = 0.256
 LSB_PER_VOLT = 32768 / FSR_VOLT
+ALERT_RDY_PIN = 6
+RDY_WAIT_TIMEOUT_US = int((2_000_000 / SAMPLE_RATE_HZ) + 200)
+
+
+def _configure_alert_rdy(i2c):
+    if machine is None:
+        return None
+
+    try:
+        rdy_pin = machine.Pin(ALERT_RDY_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
+    except Exception:
+        return None
+
+    try:
+        # ADS1115 conversion-ready mode per datasheet: Lo MSB=0, Hi MSB=1.
+        i2c.writeto_mem(ADS1115_ADDR, REG_LO_THRESH, b"\x00\x00")
+        i2c.writeto_mem(ADS1115_ADDR, REG_HI_THRESH, b"\x80\x00")
+        i2c.writeto_mem(
+            ADS1115_ADDR,
+            REG_CONFIG,
+            bytes([(ADS1115_CFG_RDY >> 8) & 0xFF, ADS1115_CFG_RDY & 0xFF]),
+        )
+        return rdy_pin
+    except Exception:
+        return None
+
+
+def wait_ads1115_ready(rdy_pin, timeout_us=RDY_WAIT_TIMEOUT_US):
+    if rdy_pin is None:
+        return True
+
+    start_us = time.ticks_us()
+    while rdy_pin.value() == 1:
+        if time.ticks_diff(time.ticks_us(), start_us) >= timeout_us:
+            return False
+    return True
 
 
 def setup_ads1115():
     if machine is None:
-        return True
+        return True, None
     i2c = machine.I2C(0, sda=machine.Pin(0), scl=machine.Pin(1), freq=400000)
     try:
         i2c.writeto_mem(ADS1115_ADDR, REG_CONFIG, bytes([(ADS1115_CFG >> 8) & 0xFF, ADS1115_CFG & 0xFF]))
+        rdy_pin = _configure_alert_rdy(i2c)
         time.sleep_ms(10)
-        return i2c
+        return i2c, rdy_pin
     except Exception:
-        return None
+        return None, None
 
 
 def read_ads1115_raw(i2c):
@@ -362,10 +403,15 @@ def main():
         print("Bluetooth support missing; this script must run on a MicroPython board with BLE enabled.")
         return
 
-    i2c = setup_ads1115()
+    i2c, rdy_pin = setup_ads1115()
     if i2c is None:
         print("ADS1115 not detected; using test mode.")
         i2c = None
+        rdy_pin = None
+    elif rdy_pin is None:
+        print("ADS1115 ALERT/RDY not active; falling back to sleep-based sampling.")
+    else:
+        print("ADS1115 ALERT/RDY active on GP{}".format(ALERT_RDY_PIN))
 
     stream = BleChunkedStream()
     stream.start()
@@ -383,16 +429,30 @@ def main():
     print("Waiting for browser connection...")
     sample_buffer = []
     sample_interval_us = int(round(1_000_000 / SAMPLE_RATE_HZ))
-    last_sample_time_us = time.ticks_us()
+    next_sample_us = time.ticks_us()
+    missed_rdy = 0
+    consecutive_missed = 0
     loop_count = 0
 
     while True:
         if i2c is not None:
-            now_us = time.ticks_us()
-            elapsed = time.ticks_diff(now_us, last_sample_time_us)
-            if elapsed < sample_interval_us:
-                time.sleep_us(sample_interval_us - elapsed)
-            last_sample_time_us = time.ticks_us()
+            if rdy_pin is not None:
+                if wait_ads1115_ready(rdy_pin, sample_interval_us + 200):
+                    consecutive_missed = 0
+                else:
+                    missed_rdy += 1
+                    consecutive_missed += 1
+                    if consecutive_missed >= 10:
+                        print("ALERT/RDY never asserts; switching to timed sampling.")
+                        rdy_pin = None
+            else:
+                # Absolute deadlines: loop/BLE overhead doesn't accumulate into a lower rate.
+                next_sample_us = time.ticks_add(next_sample_us, sample_interval_us)
+                wait_us = time.ticks_diff(next_sample_us, time.ticks_us())
+                if wait_us > 0:
+                    time.sleep_us(wait_us)
+                elif wait_us < -5 * sample_interval_us:
+                    next_sample_us = time.ticks_us()
 
             raw = read_ads1115_raw(i2c)
             sample_buffer.append(raw)
@@ -434,6 +494,9 @@ def main():
             if dropped_chunks:
                 print("Dropped chunks due to full send queue:", dropped_chunks)
                 dropped_chunks = 0
+            if missed_rdy:
+                print("ALERT/RDY wait timeouts:", missed_rdy)
+                missed_rdy = 0
             print("20 second sample complete. Restarting collection cycle.")
             stream.sample_count = 0
             stream.packet_count = 0

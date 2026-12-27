@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WiFi FFT Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --panel: #111827;
+      --panel-2: #1f2937;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #34d399;
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Arial, Helvetica, sans-serif;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding: 24px;
+      box-sizing: border-box;
+    }
+
+    .app {
+      width: min(1100px, 100%);
+      background: var(--panel);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 16px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    h1 {
+      margin: 0 0 14px 0;
+      font-size: 22px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 16px;
+      cursor: pointer;
+      color: #0f172a;
+      background: var(--accent);
+      font-weight: 700;
+    }
+
+    button.secondary {
+      background: #cbd5e1;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .input-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+
+    .input-row input,
+    .input-row select {
+      width: 90px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: #0f172a;
+      color: var(--text);
+      padding: 6px 8px;
+      font: inherit;
+    }
+
+    .status {
+      font-size: 14px;
+      color: var(--muted);
+      min-height: 20px;
+      flex: 1;
+    }
+
+    .panel {
+      background: var(--panel-2);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 12px;
+      padding: 12px;
+    }
+
+    canvas {
+      width: 100%;
+      height: 420px;
+      display: block;
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.75), rgba(15, 23, 42, 1));
+      border-radius: 10px;
+    }
+
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 20px;
+      color: var(--muted);
+      margin-top: 8px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>WiFi ADS1115 Zeit-Spektrum Viewer</h1>
+
+    <div class="toolbar">
+      <button id="connectBtn">Verbinden</button>
+      <button id="captureBtn" class="secondary" disabled>20-Sekunden-Sample starten</button>
+      <label class="input-row" for="windowSizeInput">
+        Fenstergröße
+        <input id="windowSizeInput" type="number" min="128" max="4096" step="16" value="4096" />
+      </label>
+      <button id="saveBtn" class="secondary" disabled>Als .bin.gz speichern</button>
+      <button id="loadBtn" class="secondary" type="button">.bin.gz laden</button>
+      <input id="loadFileInput" type="file" accept=".bin,.gz,.bin.gz,application/gzip,application/octet-stream" multiple hidden />
+      <label class="input-row" for="windowFunctionSelect">
+        Fensterfunktion
+        <select id="windowFunctionSelect">
+          <option value="rectangular">Rechteck</option>
+          <option value="hann" selected>Hann</option>
+          <option value="hamming">Hamming</option>
+        </select>
+      </label>
+      <label class="input-row" for="clippingInput">
+        Clipping
+        <input id="clippingInput" type="number" min="1" max="100000" step="1" value="10000" />
+      </label>
+      <button id="zoomInBtn" class="secondary" type="button">Zoom +</button>
+      <button id="zoomOutBtn" class="secondary" type="button">Zoom -</button>
+      <button id="zoomResetBtn" class="secondary" type="button">Zoom zurücksetzen</button>
+      <div id="status" class="status">Nicht verbunden</div>
+    </div>
+
+    <div class="panel">
+      <canvas id="fftCanvas" width="1000" height="420"></canvas>
+      <div class="meta">
+        <span>Abtastrate: <strong id="sampleRate">860 Hz</strong></span>
+        <span>Fenster: <strong id="windowSize">4096</strong></span>
+        <span>Fensterfunktion: <strong id="windowFunctionValue">Hann</strong></span>
+        <span>Clipping: <strong id="clippingValue">10000</strong></span>
+        <span>Erfasste Samples: <strong id="sampleCount">0</strong></span>
+        <span>Hover: <strong id="hoverInfo">-</strong></span>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/bin_gz.js"></script>
+  <script src="js/fft.js"></script>
+  <script src="js/tcp_client.js"></script>
+  <script src="js/test_data.js"></script>
+  <script>
+    const SAMPLE_RATE_HZ = 860;
+    const CAPTURE_SECONDS = 20;
+    const CAPTURE_SAMPLES = CAPTURE_SECONDS * SAMPLE_RATE_HZ;
+
+    const connectBtn = document.getElementById('connectBtn');
+    const captureBtn = document.getElementById('captureBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const loadBtn = document.getElementById('loadBtn');
+    const loadFileInput = document.getElementById('loadFileInput');
+    const statusEl = document.getElementById('status');
+    const sampleRateEl = document.getElementById('sampleRate');
+    const sampleCountEl = document.getElementById('sampleCount');
+    const windowSizeEl = document.getElementById('windowSize');
+    const windowFunctionValueEl = document.getElementById('windowFunctionValue');
+    const clippingValueEl = document.getElementById('clippingValue');
+    const hoverInfoEl = document.getElementById('hoverInfo');
+    const windowSizeInput = document.getElementById('windowSizeInput');
+    const windowFunctionSelect = document.getElementById('windowFunctionSelect');
+    const clippingInput = document.getElementById('clippingInput');
+    const fftCanvas = document.getElementById('fftCanvas');
+    const ctx = fftCanvas.getContext('2d');
+
+    let collectedSamples = [];
+    let captureActive = false;
+    let lastSpectrogram = null;
+    let streamReceiver = null;
+    let spectrogramCache = new Map();
+    let zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+    let crosshair = null;
+    let dragSelection = null;
+
+    function setStatus(message, isError = false) {
+      statusEl.textContent = message;
+      statusEl.style.color = isError ? '#fca5a5' : '#94a3b8';
+    }
+
+    function onStreamDisconnected() {
+      captureActive = false;
+      captureBtn.disabled = true;
+      connectBtn.disabled = false;
+      setStatus('Verbindung getrennt. Bitte erneut verbinden.', true);
+    }
+
+    function appendSamples(samples) {
+      collectedSamples.push(...samples);
+      if (collectedSamples.length > CAPTURE_SAMPLES) {
+        collectedSamples = collectedSamples.slice(0, CAPTURE_SAMPLES);
+      }
+      sampleCountEl.textContent = collectedSamples.length;
+      saveBtn.disabled = collectedSamples.length === 0;
+
+      if (captureActive && collectedSamples.length >= CAPTURE_SAMPLES) {
+        renderTimeSpectrogram(collectedSamples.slice(0, CAPTURE_SAMPLES));
+        captureActive = false;
+        captureBtn.disabled = false;
+        setStatus('20-Sekunden-Sample abgeschlossen und Zeit-Spektrum aktualisiert.');
+      }
+    }
+
+    streamReceiver = new TcpStreamTools.TcpStreamReceiver(
+      setStatus,
+      appendSamples,
+      onStreamDisconnected
+    );
+
+    async function connectWifi() {
+      try {
+        connectBtn.disabled = true;
+        setStatus('Verbinde WebSocket...');
+        const host = window.location.host;
+        const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        await streamReceiver.connect(`${scheme}://${host}/ws`);
+        captureBtn.disabled = false;
+        setStatus('Verbunden. Bereit für 20-Sekunden-Capture.');
+      } catch (error) {
+        setStatus(`Verbindung fehlgeschlagen: ${error.message || error}`, true);
+        connectBtn.disabled = false;
+      }
+    }
+
+    async function captureWindow() {
+      if (!streamReceiver.isConnected()) {
+        setStatus('Bitte zuerst verbinden.', true);
+        return;
+      }
+
+      captureActive = true;
+      captureBtn.disabled = true;
+      saveBtn.disabled = true;
+      collectedSamples = [];
+      streamReceiver.resetBuffer();
+      sampleCountEl.textContent = '0';
+      setStatus('Sammle 20 Sekunden Daten...');
+    }
+
+    async function saveCapturedData() {
+      if (!collectedSamples.length) {
+        setStatus('Keine Samples zum Speichern vorhanden.', true);
+        return;
+      }
+
+      try {
+        const framedData = BinGzTools.buildReceiverFrameBytes(collectedSamples);
+        const compressed = await BinGzTools.gzipBytes(framedData);
+        const filename = BinGzTools.buildExportFilename(collectedSamples.length, SAMPLE_RATE_HZ);
+
+        if (compressed) {
+          BinGzTools.downloadBlob(new Blob([compressed], { type: 'application/gzip' }), filename);
+          setStatus(`Gespeichert: ${filename}`);
+          return;
+        }
+
+        const fallbackName = filename.replace('.bin.gz', '.bin');
+        BinGzTools.downloadBlob(new Blob([framedData], { type: 'application/octet-stream' }), fallbackName);
+        setStatus('Browser ohne gzip-API: unkomprimierte .bin gespeichert.', true);
+      } catch (error) {
+        setStatus(`Speichern fehlgeschlagen: ${error.message || error}`, true);
+      }
+    }
+
+    function getWindowSizeFromInput() {
+      const parsed = Number(windowSizeInput.value);
+      if (!Number.isFinite(parsed)) {
+        windowSizeInput.value = '4096';
+        return 4096;
+      }
+      const clamped = Math.max(128, Math.min(4096, Math.floor(parsed)));
+      windowSizeInput.value = String(clamped);
+      return clamped;
+    }
+
+    function getClippingFromInput() {
+      const parsed = Number(clippingInput.value);
+      if (!Number.isFinite(parsed)) {
+        clippingInput.value = '10000';
+        return 10000;
+      }
+      const clamped = Math.max(1, Math.min(100000, Math.floor(parsed)));
+      clippingInput.value = String(clamped);
+      return clamped;
+    }
+
+    function colorForIntensity(v) {
+      const value = Math.max(0, Math.min(1, v));
+      if (value < 0.25) {
+        const t = value / 0.25;
+        return `rgb(${Math.floor(15 + 30 * t)}, ${Math.floor(23 + 70 * t)}, ${Math.floor(42 + 120 * t)})`;
+      }
+      if (value < 0.5) {
+        const t = (value - 0.25) / 0.25;
+        return `rgb(${Math.floor(45 + 40 * t)}, ${Math.floor(93 + 80 * t)}, ${Math.floor(162 + 70 * t)})`;
+      }
+      if (value < 0.75) {
+        const t = (value - 0.5) / 0.25;
+        return `rgb(${Math.floor(85 + 120 * t)}, ${Math.floor(173 + 70 * t)}, ${Math.floor(232 - 120 * t)})`;
+      }
+      const t = (value - 0.75) / 0.25;
+      return `rgb(${Math.floor(205 + 45 * t)}, ${Math.floor(243 - 70 * t)}, ${Math.floor(112 - 95 * t)})`;
+    }
+
+    function cacheKeyForSamples(samples) {
+      const requestedWindowSize = getWindowSizeFromInput();
+      const windowSize = FftTools.effectiveNfft(samples.length, requestedWindowSize);
+      const windowKey = windowFunctionSelect.value;
+      let hash = 2166136261;
+      const stride = Math.max(1, Math.floor(samples.length / 4096));
+      for (let i = 0; i < samples.length; i += stride) {
+        const value = Math.round(Number(samples[i]) || 0);
+        hash ^= value;
+        hash = Math.imul(hash, 16777619);
+      }
+      return `${samples.length}|${windowSize}|${windowKey}|257|${hash >>> 0}`;
+    }
+
+    function calculateSpectrogram(samples) {
+      const requestedWindowSize = getWindowSizeFromInput();
+      const windowSize = FftTools.effectiveNfft(samples.length, requestedWindowSize);
+      const hopSize = Math.max(1, windowSize - Math.floor(windowSize * 0.95));
+      const detrended = FftTools.removeDrift(samples, 257);
+      const frames = FftTools.stftMagnitudes(detrended, windowSize, hopSize, windowFunctionSelect.value);
+      return { frames, windowSize, hopSize, bins: frames[0] ? frames[0].length : 0 };
+    }
+
+    function renderSpectrogramView() {
+      if (!lastSpectrogram) return;
+
+      const clipping = getClippingFromInput();
+      const { frames, windowSize, hopSize, bins } = lastSpectrogram;
+      const width = fftCanvas.width;
+      const height = fftCanvas.height;
+      const padding = 40;
+      const graphWidth = width - padding * 2;
+      const graphHeight = height - padding * 2;
+      const maxMagnitude = Math.max(1, clipping);
+
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, width, height);
+
+      const fStart = Math.floor(zoomView.frequencyMin * bins);
+      const fEnd = Math.ceil(zoomView.frequencyMax * bins);
+      const tStart = Math.floor(zoomView.timeMin * frames.length);
+      const tEnd = Math.ceil(zoomView.timeMax * frames.length);
+      const visibleBins = Math.max(1, fEnd - fStart);
+      const visibleFrames = Math.max(1, tEnd - tStart);
+
+      for (let tIndex = tStart; tIndex < tEnd; tIndex++) {
+        if (!frames[tIndex]) continue;
+        const ty = (tIndex - tStart) / visibleFrames;
+        const y0 = padding + ty * graphHeight;
+        const y1 = padding + ((tIndex - tStart + 1) / visibleFrames) * graphHeight;
+
+        for (let fIndex = fStart; fIndex < fEnd; fIndex++) {
+          const fx = (fIndex - fStart) / visibleBins;
+          const x0 = padding + fx * graphWidth;
+          const x1 = padding + ((fIndex - fStart + 1) / visibleBins) * graphWidth;
+          const clippedMagnitude = Math.min(frames[tIndex][fIndex] || 0, maxMagnitude);
+          ctx.fillStyle = colorForIntensity(clippedMagnitude / maxMagnitude);
+          ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+        }
+      }
+
+      ctx.strokeStyle = 'rgba(148,163,184,0.5)';
+      ctx.beginPath();
+      ctx.moveTo(padding, padding);
+      ctx.lineTo(padding, height - padding);
+      ctx.lineTo(width - padding, height - padding);
+      ctx.stroke();
+
+      const totalDurationSec = (windowSize + Math.max(0, frames.length - 1) * hopSize) / SAMPLE_RATE_HZ;
+      const visibleDuration = (zoomView.timeMax - zoomView.timeMin) * totalDurationSec;
+      const startDuration = zoomView.timeMin * totalDurationSec;
+      const frequencyStart = zoomView.frequencyMin * (SAMPLE_RATE_HZ / 2);
+      const frequencyEnd = zoomView.frequencyMax * (SAMPLE_RATE_HZ / 2);
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '12px Arial';
+      ctx.fillText(`${frequencyStart.toFixed(1)} Hz`, padding, height - 8);
+      ctx.fillText(`${frequencyEnd.toFixed(1)} Hz`, width - padding - 62, height - 8);
+      ctx.fillText('Frequenz', width / 2 - 28, height - 8);
+      ctx.fillText(`${startDuration.toFixed(1)} s`, 8, padding + 4);
+      ctx.fillText(`${(startDuration + visibleDuration).toFixed(1)} s`, 8, height - padding + 4);
+
+      if (crosshair) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(crosshair.x, padding);
+        ctx.lineTo(crosshair.x, height - padding);
+        ctx.moveTo(padding, crosshair.y);
+        ctx.lineTo(width - padding, crosshair.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      windowSizeEl.textContent = String(windowSize);
+      windowFunctionValueEl.textContent = FftTools.windowLabel(windowFunctionSelect.value);
+      clippingValueEl.textContent = String(clipping);
+
+      lastSpectrogram.padding = padding;
+      lastSpectrogram.graphWidth = graphWidth;
+      lastSpectrogram.graphHeight = graphHeight;
+      lastSpectrogram.clipping = clipping;
+    }
+
+    function renderTimeSpectrogram(samples) {
+      const cacheKey = cacheKeyForSamples(samples);
+      let cached = spectrogramCache.get(cacheKey);
+      if (!cached) {
+        cached = calculateSpectrogram(samples);
+        spectrogramCache.set(cacheKey, cached);
+      }
+      lastSpectrogram = cached;
+      zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      crosshair = null;
+      renderSpectrogramView();
+    }
+
+    function canvasPointFromEvent(event) {
+      const rect = fftCanvas.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) * (fftCanvas.width / rect.width),
+        y: (event.clientY - rect.top) * (fftCanvas.height / rect.height)
+      };
+    }
+
+    function normalizedGraphPoint(point) {
+      if (!lastSpectrogram) return null;
+      const p = lastSpectrogram.padding;
+      const gx = lastSpectrogram.graphWidth;
+      const gy = lastSpectrogram.graphHeight;
+      if (point.x < p || point.x > p + gx || point.y < p || point.y > p + gy) return null;
+      return {
+        x: (point.x - p) / gx,
+        y: (point.y - p) / gy
+      };
+    }
+
+    function handleSpectrogramMouseMove(event) {
+      if (!lastSpectrogram) return;
+      const point = canvasPointFromEvent(event);
+      crosshair = point;
+      const graphPoint = normalizedGraphPoint(point);
+
+      if (!graphPoint) {
+        hoverInfoEl.textContent = '-';
+        renderSpectrogramView();
+        return;
+      }
+
+      const binFloat = zoomView.frequencyMin * lastSpectrogram.bins
+        + graphPoint.x * (zoomView.frequencyMax - zoomView.frequencyMin) * lastSpectrogram.bins;
+      const frameFloat = zoomView.timeMin * lastSpectrogram.frames.length
+        + (1 - graphPoint.y) * (zoomView.timeMax - zoomView.timeMin) * lastSpectrogram.frames.length;
+      const bin = Math.max(0, Math.min(lastSpectrogram.bins - 1, Math.floor(binFloat)));
+      const frame = Math.max(0, Math.min(lastSpectrogram.frames.length - 1, Math.floor(frameFloat)));
+      const frequency = bin * (SAMPLE_RATE_HZ / 2) / Math.max(1, lastSpectrogram.bins - 1);
+      const visibleDuration = (zoomView.timeMax - zoomView.timeMin)
+        * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
+        / SAMPLE_RATE_HZ;
+      const startTime = zoomView.timeMin
+        * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
+        / SAMPLE_RATE_HZ;
+      const time = startTime + (1 - graphPoint.y) * visibleDuration;
+
+      hoverInfoEl.textContent = `${frequency.toFixed(1)} Hz | ${time.toFixed(3)} s | ${lastSpectrogram.frames[frame][bin].toFixed(1)} Magnitude`;
+      renderSpectrogramView();
+    }
+
+    fftCanvas.addEventListener('mousemove', handleSpectrogramMouseMove);
+    fftCanvas.addEventListener('mouseleave', () => {
+      crosshair = null;
+      hoverInfoEl.textContent = '-';
+      renderSpectrogramView();
+    });
+
+    document.getElementById('zoomInBtn').addEventListener('click', () => {
+      zoomView = {
+        frequencyMin: 0.25,
+        frequencyMax: 0.75,
+        timeMin: 0.25,
+        timeMax: 0.75
+      };
+      renderSpectrogramView();
+    });
+
+    document.getElementById('zoomOutBtn').addEventListener('click', () => {
+      zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      renderSpectrogramView();
+    });
+
+    document.getElementById('zoomResetBtn').addEventListener('click', () => {
+      zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      renderSpectrogramView();
+    });
+
+    clippingInput.addEventListener('change', () => {
+      clippingValueEl.textContent = String(getClippingFromInput());
+      renderSpectrogramView();
+    });
+
+    windowSizeInput.addEventListener('change', () => {
+      windowSizeEl.textContent = String(getWindowSizeFromInput());
+      if (collectedSamples.length > 0 && !captureActive) renderTimeSpectrogram(collectedSamples.slice());
+    });
+
+    windowFunctionSelect.addEventListener('change', () => {
+      windowFunctionValueEl.textContent = FftTools.windowLabel(windowFunctionSelect.value);
+      if (collectedSamples.length > 0 && !captureActive) renderTimeSpectrogram(collectedSamples.slice());
+    });
+
+    connectBtn.addEventListener('click', connectWifi);
+    captureBtn.addEventListener('click', captureWindow);
+    saveBtn.addEventListener('click', saveCapturedData);
+
+    async function loadSelectedFiles(fileList) {
+      if (!fileList || fileList.length === 0) return;
+      try {
+        const loaded = await BinGzTools.loadFiles(fileList);
+        if (loaded.values.length === 0) {
+          setStatus('Keine verwertbaren Int32-Werte geladen.', true);
+          return;
+        }
+        collectedSamples = loaded.values;
+        captureActive = false;
+        streamReceiver.resetBuffer();
+        saveBtn.disabled = false;
+        sampleCountEl.textContent = String(collectedSamples.length);
+        setStatus(`Geladen: ${collectedSamples.length} Werte | ${loaded.modes.join(', ')}`);
+        renderTimeSpectrogram(collectedSamples.slice());
+      } catch (error) {
+        setStatus(`Laden fehlgeschlagen: ${error.message || error}`, true);
+      }
+    }
+
+    loadBtn.addEventListener('click', () => loadFileInput.click());
+    loadFileInput.addEventListener('change', event => loadSelectedFiles(event.target.files));
+
+    sampleRateEl.textContent = `${SAMPLE_RATE_HZ} Hz`;
+    windowFunctionValueEl.textContent = FftTools.windowLabel(windowFunctionSelect.value);
+    renderTimeSpectrogram(new Array(430).fill(0));
+  </script>
+</body>
+</html>
