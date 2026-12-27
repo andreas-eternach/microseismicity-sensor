@@ -71,12 +71,23 @@
   }
 
   class BluetoothReceiver {
-    constructor(onStatus, onSamples) {
+    constructor(onStatus, onSamples, onDisconnect) {
       this.onStatus = onStatus;
       this.onSamples = onSamples;
+      this.onDisconnect = onDisconnect;
       this.device = null;
       this.characteristic = null;
       this.rxBuffer = new Uint8Array(0);
+      this.handleCharacteristicNotification = event => this.handleNotification(event);
+      this.handleDisconnect = () => {
+        if (this.characteristic) {
+          this.characteristic.removeEventListener('characteristicvaluechanged', this.handleCharacteristicNotification);
+        }
+        this.characteristic = null;
+        this.resetBuffer();
+        this.onDisconnect();
+        this.onStatus('Verbindung getrennt. Bitte erneut verbinden.', true);
+      };
     }
 
     isSecureContext() {
@@ -87,14 +98,15 @@
       if (!navigator.bluetooth) throw new Error('Web Bluetooth wird in diesem Browser nicht unterstützt.');
       if (!this.isSecureContext()) throw new Error('Web Bluetooth erfordert HTTPS oder localhost.');
 
+      let device;
       try {
-        this.device = await navigator.bluetooth.requestDevice({
+        device = await navigator.bluetooth.requestDevice({
           filters: [{ services: [SERVICE_UUID] }, { namePrefix: 'vmd' }, { namePrefix: 'pico' }],
           optionalServices: [SERVICE_UUID]
         });
       } catch (selectionError) {
         if (selectionError && selectionError.name === 'NotFoundError') {
-          this.device = await navigator.bluetooth.requestDevice({
+          device = await navigator.bluetooth.requestDevice({
             acceptAllDevices: true,
             optionalServices: [SERVICE_UUID]
           });
@@ -103,17 +115,18 @@
         }
       }
 
-      this.device.addEventListener('gattserverdisconnected', () => {
-        this.characteristic = null;
-        this.onStatus('Verbindung getrennt. Bitte erneut verbinden.', true);
-      });
+      if (this.device) this.device.removeEventListener('gattserverdisconnected', this.handleDisconnect);
+      this.device = device;
+      device.addEventListener('gattserverdisconnected', this.handleDisconnect);
 
-      await this.device.gatt.connect();
-      const service = await this.device.gatt.getPrimaryService(SERVICE_UUID);
-      this.characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
-      await this.characteristic.startNotifications();
-      this.characteristic.addEventListener('characteristicvaluechanged', event => this.handleNotification(event));
-      this.onStatus(`Verbunden mit ${this.device.name || 'BLE-Gerät'}`);
+      await device.gatt.connect();
+      const service = await device.gatt.getPrimaryService(SERVICE_UUID);
+      const characteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+      await characteristic.startNotifications();
+      if (!device.gatt.connected) throw new Error('Verbindung während der Einrichtung getrennt.');
+      this.characteristic = characteristic;
+      characteristic.addEventListener('characteristicvaluechanged', this.handleCharacteristicNotification);
+      this.onStatus(`Verbunden mit ${device.name || 'BLE-Gerät'}`);
     }
 
     handleNotification(event) {

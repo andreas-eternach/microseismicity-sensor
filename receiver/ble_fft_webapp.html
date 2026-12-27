@@ -245,7 +245,7 @@
       <button id="captureBtn" class="secondary" disabled>20-Sekunden-Sample starten</button>
       <label class="input-row" for="windowSizeInput">
         Fenstergröße
-        <input id="windowSizeInput" type="number" min="128" max="4096" step="16" value="4096" />
+        <input id="windowSizeInput" type="number" min="128" max="4096" step="16" value="1024" />
       </label>
       <button id="saveBtn" class="secondary" disabled>Als .bin.gz speichern</button>
       <button id="loadBtn" class="secondary" type="button">.bin.gz laden</button>
@@ -273,7 +273,7 @@
         <canvas id="fftCanvas" width="1000" height="420"></canvas>
         <div class="meta">
           <span>Abtastrate: <strong id="sampleRate">860 Hz</strong></span>
-          <span>Fenster: <strong id="windowSize">4096</strong></span>
+          <span>Fenster: <strong id="windowSize">1024</strong></span>
           <span>Fensterfunktion: <strong id="windowFunctionValue">Hann</strong></span>
           <span>Clipping: <strong id="clippingValue">10000</strong></span>
           <span>Erfasste Samples: <strong id="sampleCount">0</strong></span>
@@ -372,6 +372,7 @@
     let captureStartTime = 0;
     let lastSpectrogram = null;
     let bluetoothReceiver = null;
+    let connecting = false;
     let spectrogramCache = new Map();
     let zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
     let crosshair = null;
@@ -388,10 +389,8 @@
 
     function onGattDisconnected() {
       captureActive = false;
-      characteristic = null;
       captureBtn.disabled = true;
-      connectBtn.disabled = false;
-      setStatus('Verbindung getrennt. Bitte erneut verbinden.', true);
+      connectBtn.disabled = connecting;
     }
 
     function setStatus(message, isError = false) {
@@ -420,7 +419,8 @@
 
     bluetoothReceiver = new BluetoothTools.BluetoothReceiver(
       setStatus,
-      appendSamples
+      appendSamples,
+      onGattDisconnected
     );
 
     function decodeFramedInt32(payload) {
@@ -471,8 +471,8 @@
     function getWindowSizeFromInput() {
       const parsed = Number(windowSizeInput.value);
       if (!Number.isFinite(parsed)) {
-        windowSizeInput.value = '4096';
-        return 4096;
+        windowSizeInput.value = '1024';
+        return 1024;
       }
 
       const clamped = Math.max(128, Math.min(4096, Math.floor(parsed)));
@@ -593,17 +593,22 @@
     }
 
     async function connectBluetooth() {
+      connecting = true;
       try {
         connectBtn.disabled = true;
         setStatus('Gerät auswählen...');
         await bluetoothReceiver.connect();
-        device = bluetoothReceiver.device;
-        characteristic = bluetoothReceiver.characteristic;
+        if (!bluetoothReceiver.characteristic || !bluetoothReceiver.device.gatt.connected) {
+          if (bluetoothReceiver.characteristic) bluetoothReceiver.handleDisconnect();
+          throw new Error('Verbindung während der Einrichtung getrennt.');
+        }
         captureBtn.disabled = false;
       } catch (error) {
         const details = error && error.name ? `${error.name}: ${error.message || error}` : `${error}`;
         setStatus(`Verbindung fehlgeschlagen: ${details}`, true);
-        connectBtn.disabled = false;
+      } finally {
+        connecting = false;
+        connectBtn.disabled = Boolean(bluetoothReceiver.characteristic);
       }
     }
 
@@ -1488,7 +1493,7 @@
 
     createTestComponent(100, 86);
     createTestComponent(50, 172);
-    renderTimeSpectrogram(new Array(430).fill(0));
+    renderTimeSpectrogram(new Array(getWindowSizeFromInput()).fill(0));
   </script>
 </body>
 </html>
