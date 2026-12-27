@@ -133,12 +133,77 @@
       margin-top: 8px;
       font-size: 13px;
     }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .tab-button {
+      background: #334155;
+      color: var(--text);
+    }
+
+    .tab-button.active {
+      background: var(--accent);
+      color: #0f172a;
+    }
+
+    .tab-content.hidden {
+      display: none;
+    }
+
+    .test-data-panel {
+      display: grid;
+      gap: 12px;
+    }
+
+    .test-data-row {
+      display: grid;
+      grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto;
+      gap: 10px;
+      align-items: end;
+      padding: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.35);
+    }
+
+    .test-data-row .input-row {
+      justify-content: space-between;
+    }
+
+    .test-data-row .input-row input {
+      width: 140px;
+    }
+
+    .test-data-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 20px;
+      color: var(--muted);
+      margin-top: 8px;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
   <div class="app">
     <h1>BLE ADS1115 Zeit-Spektrum Viewer</h1>
 
+    <div class="tabs">
+      <button id="mainTabButton" class="tab-button active" type="button">Haupttab</button>
+      <button id="testDataTabButton" class="tab-button" type="button">Testdaten</button>
+    </div>
+
+    <section id="mainTab" class="tab-content">
     <div class="toolbar">
       <button id="connectBtn">Verbinden</button>
       <button id="captureBtn" class="secondary" disabled>20-Sekunden-Sample starten</button>
@@ -177,18 +242,31 @@
         </div>
       </div>
     </div>
+    </section>
+
+    <div class="tab-content hidden" id="testDataTab">
+      <div class="test-data-panel">
+        <div class="test-data-actions">
+          <label class="input-row" for="testSampleCount">
+            Anzahl Samples
+            <input id="testSampleCount" type="number" min="16" max="1000000" step="1" value="17200" />
+          </label>
+          <button id="addTestComponent" class="secondary" type="button">Sinus hinzufügen</button>
+        </div>
+        <div id="testComponentList"></div>
+        <button id="generateTestData" type="button">Testdaten erzeugen und Spektrogramm anzeigen</button>
+      </div>
+    </div>
   </div>
 
+  <script src="js/bin_gz.js"></script>
+  <script src="js/fft.js"></script>
+  <script src="js/bluetooth.js"></script>
+  <script src="js/test_data.js"></script>
   <script>
     const SAMPLE_RATE_HZ = 860;
     const CAPTURE_SECONDS = 20;
     const CAPTURE_SAMPLES = CAPTURE_SECONDS * SAMPLE_RATE_HZ;
-    const PACKET_SAMPLES = 32;
-    const FRAME_SYNC = [0xAA, 0x55];
-    const PACKET_HEADER_BYTES = 6;
-
-    const serviceUuid = '4fafc201-1fb5-459e-8fcc-c5c9cfd1bc00';
-    const characteristicUuid = '4fafc202-1fb5-459e-8fcc-c5c9cfd1bc00';
 
     const connectBtn = document.getElementById('connectBtn');
     const captureBtn = document.getElementById('captureBtn');
@@ -208,13 +286,11 @@
     const fftCanvas = document.getElementById('fftCanvas');
     const ctx = fftCanvas.getContext('2d');
 
-    let device = null;
-    let characteristic = null;
-    let rxBuffer = new Uint8Array(0);
     let collectedSamples = [];
     let captureActive = false;
     let captureStartTime = 0;
     let lastSpectrogram = null;
+    let bluetoothReceiver = null;
 
     function isSecureContextForBluetooth() {
       // Web Bluetooth only works in secure contexts.
@@ -245,60 +321,38 @@
       }
       sampleCountEl.textContent = collectedSamples.length;
       saveBtn.disabled = collectedSamples.length === 0;
+
+      if (captureActive && collectedSamples.length >= CAPTURE_SAMPLES) {
+        renderTimeSpectrogram(collectedSamples.slice(0, CAPTURE_SAMPLES));
+        captureActive = false;
+        captureBtn.disabled = false;
+        setStatus('20-Sekunden-Sample abgeschlossen und Zeit-Spektrum aktualisiert.');
+      }
     }
 
-    function buildReceiverFrameBytes(samples) {
-      // receiver.py format: repeated FRAME_SYNC + little-endian int32 value.
-      // Values are first reduced to signed int16 and then stored as int32 for compatibility.
-      const out = new Uint8Array(samples.length * (FRAME_SYNC.length + 4));
-      const view = new DataView(out.buffer);
-      for (let i = 0; i < samples.length; i++) {
-        let value = Math.round(samples[i]);
-        if (value > 32767) {
-          value = 32767;
-        } else if (value < -32768) {
-          value = -32768;
-        }
-        const base = i * (FRAME_SYNC.length + 4);
-        out[base] = FRAME_SYNC[0];
-        out[base + 1] = FRAME_SYNC[1];
-        view.setInt32(base + FRAME_SYNC.length, value, true);
-      }
-      return out;
+    bluetoothReceiver = new BluetoothTools.BluetoothReceiver(
+      setStatus,
+      appendSamples
+    );
+
+    function decodeFramedInt32(payload) {
+      return BinGzTools.decodeFramedInt32(payload);
     }
 
-    async function gzipBytes(rawBytes) {
-      if (typeof CompressionStream !== 'function') {
-        return null;
-      }
+    function decodePlainInt32(payload) {
+      return BinGzTools.decodePlainInt32(payload);
+    }
 
-      const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream('gzip'));
-      const compressedBuffer = await new Response(stream).arrayBuffer();
-      return new Uint8Array(compressedBuffer);
+    function decodeFilePayload(payload) {
+      return BinGzTools.decodeFilePayload(payload);
     }
 
     function buildExportFilename(sampleCount) {
-      const now = new Date();
-      const yy = String(now.getFullYear()).slice(-2);
-      const MM = String(now.getMonth() + 1).padStart(2, '0');
-      const dd = String(now.getDate()).padStart(2, '0');
-      const HH = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      const ss = String(now.getSeconds()).padStart(2, '0');
-      const timestamp = `${yy}${MM}${dd}${HH}${mm}${ss}`;
-      const elapsedSec = (sampleCount / SAMPLE_RATE_HZ).toFixed(3).replace('.', '_');
-      return `usb_data_cycle_1_${timestamp}_samples_${sampleCount}_time_${elapsedSec}s.bin.gz`;
+      return BinGzTools.buildExportFilename(sampleCount, SAMPLE_RATE_HZ);
     }
 
     function downloadBlob(blob, filename) {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      BinGzTools.downloadBlob(blob, filename);
     }
 
     async function saveCapturedData() {
@@ -308,19 +362,18 @@
       }
 
       try {
-        const framedData = buildReceiverFrameBytes(collectedSamples);
-        const compressed = await gzipBytes(framedData);
-        const filename = buildExportFilename(collectedSamples.length);
+        const framedData = BinGzTools.buildReceiverFrameBytes(collectedSamples);
+        const compressed = await BinGzTools.gzipBytes(framedData);
+        const filename = BinGzTools.buildExportFilename(collectedSamples.length, SAMPLE_RATE_HZ);
 
         if (compressed) {
-          downloadBlob(new Blob([compressed], { type: 'application/gzip' }), filename);
+          BinGzTools.downloadBlob(new Blob([compressed], { type: 'application/gzip' }), filename);
           setStatus(`Gespeichert: ${filename}`);
           return;
         }
 
-        // Fallback fuer Browser ohne CompressionStream.
         const fallbackName = filename.replace('.bin.gz', '.bin');
-        downloadBlob(new Blob([framedData], { type: 'application/octet-stream' }), fallbackName);
+        BinGzTools.downloadBlob(new Blob([framedData], { type: 'application/octet-stream' }), fallbackName);
         setStatus('Browser ohne gzip-API: unkomprimierte .bin gespeichert.', true);
       } catch (error) {
         setStatus(`Speichern fehlgeschlagen: ${error.message || error}`, true);
@@ -452,55 +505,12 @@
     }
 
     async function connectBluetooth() {
-      if (!navigator.bluetooth) {
-        setStatus('Web Bluetooth wird in diesem Browser nicht unterstützt.', true);
-        return;
-      }
-
-      if (!isSecureContextForBluetooth()) {
-        setStatus('Web Bluetooth erfordert HTTPS oder localhost.', true);
-        return;
-      }
-
       try {
         connectBtn.disabled = true;
         setStatus('Gerät auswählen...');
-
-        try {
-          device = await navigator.bluetooth.requestDevice({
-            filters: [
-              { services: [serviceUuid] },
-              { namePrefix: 'vmd' },
-              { namePrefix: 'pico' }
-            ],
-            optionalServices: [serviceUuid]
-          });
-        } catch (selectionError) {
-          if (selectionError && selectionError.name === 'NotFoundError') {
-            setStatus('Kein Treffer mit Service-Filter. Öffne volle Geräteliste...');
-            device = await navigator.bluetooth.requestDevice({
-              acceptAllDevices: true,
-              optionalServices: [serviceUuid]
-            });
-          } else {
-            throw selectionError;
-          }
-        }
-
-        if (!device.gatt) {
-          throw new Error('Gerät unterstützt kein GATT.');
-        }
-
-        device.removeEventListener('gattserverdisconnected', onGattDisconnected);
-        device.addEventListener('gattserverdisconnected', onGattDisconnected);
-
-        await device.gatt.connect();
-        const service = await device.gatt.getPrimaryService(serviceUuid);
-        characteristic = await service.getCharacteristic(characteristicUuid);
-        await characteristic.startNotifications();
-        characteristic.addEventListener('characteristicvaluechanged', handleNotification);
-
-        setStatus(`Verbunden mit ${device.name || 'BLE-Gerät'}`);
+        await bluetoothReceiver.connect();
+        device = bluetoothReceiver.device;
+        characteristic = bluetoothReceiver.characteristic;
         captureBtn.disabled = false;
       } catch (error) {
         const details = error && error.name ? `${error.name}: ${error.message || error}` : `${error}`;
@@ -510,7 +520,7 @@
     }
 
     async function captureOneMinute() {
-      if (!characteristic || !device) {
+      if (!bluetoothReceiver.characteristic || !bluetoothReceiver.device) {
         setStatus('Bitte zuerst verbinden.', true);
         return;
       }
@@ -519,138 +529,45 @@
       captureBtn.disabled = true;
       saveBtn.disabled = true;
       collectedSamples = [];
-      rxBuffer = new Uint8Array(0);
+      bluetoothReceiver.resetBuffer();
       sampleCountEl.textContent = '0';
       captureStartTime = performance.now();
       setStatus('Sammle 20 Sekunden Daten...');
-
-      // This triggers the recorder to start a new 20-second cycle.
-      // The device is expected to send a contiguous stream of 32-sample GATT packets.
-      try {
-        if (device.gatt && device.gatt.connected) {
-          // no-op: the recorder is already streaming after the connection
-        }
-      } catch (error) {
-        setStatus(`Capture start fehlgeschlagen: ${error.message || error}`, true);
-      }
     }
 
     function rectangularWindow(n) {
-      const window = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        window[i] = 1.0;
-      }
-      return window;
+      return FftTools.rectangularWindow(n);
     }
 
     function hannWindow(n) {
-      const window = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, n - 1));
-      }
-      return window;
+      return FftTools.hannWindow(n);
     }
 
     function hammingWindow(n) {
-      const window = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        window[i] = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / Math.max(1, n - 1));
-      }
-      return window;
+      return FftTools.hammingWindow(n);
     }
 
     function getWindowFunctionFromInput() {
       const key = windowFunctionSelect.value;
-      if (key === 'hann' || key === 'hamming' || key === 'rectangular') {
-        return key;
-      }
+      if (key === 'hann' || key === 'hamming' || key === 'rectangular') return key;
       windowFunctionSelect.value = 'rectangular';
       return 'rectangular';
     }
 
     function windowLabel(key) {
-      if (key === 'hann') {
-        return 'Hann';
-      }
-      if (key === 'hamming') {
-        return 'Hamming';
-      }
-      return 'Rechteck';
-    }
-
-    function buildWindow(n) {
-      const key = getWindowFunctionFromInput();
-      if (key === 'hann') {
-        return hannWindow(n);
-      }
-      if (key === 'hamming') {
-        return hammingWindow(n);
-      }
-      return rectangularWindow(n);
+      return FftTools.windowLabel(key);
     }
 
     function removeDrift(samples, movingWindow = 257) {
-      const window = Math.max(3, Math.min(movingWindow, samples.length));
-      const kernelSize = window % 2 === 0 ? window + 1 : window;
-      const radius = Math.floor(kernelSize / 2);
-      const trend = new Float64Array(samples.length);
-
-      for (let i = 0; i < samples.length; i++) {
-        const start = Math.max(0, i - radius);
-        const end = Math.min(samples.length - 1, i + radius);
-        let sum = 0;
-        for (let j = start; j <= end; j++) {
-          sum += samples[j];
-        }
-        trend[i] = sum / kernelSize;
-      }
-
-      const detrended = new Float64Array(samples.length);
-      for (let i = 0; i < samples.length; i++) {
-        detrended[i] = samples[i] - trend[i];
-      }
-      return detrended;
+      return FftTools.removeDrift(samples, movingWindow);
     }
 
     function fftMagnitude(samples) {
-      const n = samples.length;
-      const window = buildWindow(n);
-      const windowSum = window.reduce((sum, value) => sum + value, 0);
-      const safeWindowSum = Math.max(1e-12, windowSum);
-
-      const magnitudes = new Array(Math.floor(n / 2) + 1);
-      for (let k = 0; k < magnitudes.length; k++) {
-        let real = 0;
-        let imag = 0;
-        for (let t = 0; t < n; t++) {
-          const angle = -2 * Math.PI * k * t / n;
-          real += samples[t] * window[t] * Math.cos(angle);
-          imag += samples[t] * window[t] * Math.sin(angle);
-        }
-        // Matplotlib specgram(mode="magnitude"):
-        // abs(FFT) / sum(window), ohne eine einseitige Verdoppelung.
-        magnitudes[k] = Math.sqrt(real * real + imag * imag) / safeWindowSum;
-      }
-      return magnitudes;
+      return FftTools.fftMagnitude(samples, getWindowFunctionFromInput());
     }
 
     function stftMagnitudes(samples, windowSize, hopSize) {
-      const frames = [];
-      if (samples.length < windowSize) {
-        const padded = samples.slice();
-        while (padded.length < windowSize) {
-          padded.push(0);
-        }
-        frames.push(fftMagnitude(padded));
-        return frames;
-      }
-
-      for (let start = 0; start + windowSize <= samples.length; start += hopSize) {
-        const frame = samples.slice(start, start + windowSize);
-        frames.push(fftMagnitude(frame));
-      }
-
-      return frames;
+      return FftTools.stftMagnitudes(samples, windowSize, hopSize, getWindowFunctionFromInput());
     }
 
     function colorForIntensity(v) {
@@ -672,8 +589,10 @@
     }
 
     function renderTimeSpectrogram(samples) {
-      const windowSize = getWindowSizeFromInput();
+      const requestedWindowSize = getWindowSizeFromInput();
       const clipping = getClippingFromInput();
+
+      const windowSize = FftTools.effectiveNfft(samples.length, requestedWindowSize);
       const hopSize = Math.max(1, windowSize - Math.floor(windowSize * 0.95));
 
       const detrended = removeDrift(samples, 257);
@@ -805,6 +724,126 @@
     sampleRateEl.textContent = `${SAMPLE_RATE_HZ} Hz`;
     saveBtn.disabled = true;
     renderTimeSpectrogram(new Array(430).fill(0));
+
+    async function loadSelectedFiles(fileList) {
+      if (!fileList || fileList.length === 0) return;
+
+      try {
+        const loaded = await BinGzTools.loadFiles(fileList);
+        if (loaded.values.length === 0) {
+          setStatus('Keine verwertbaren Int32-Werte geladen.', true);
+          return;
+        }
+
+        collectedSamples = loaded.values;
+        captureActive = false;
+        bluetoothReceiver.resetBuffer();
+        captureBtn.disabled = false;
+        saveBtn.disabled = false;
+        sampleCountEl.textContent = String(collectedSamples.length);
+        setStatus(`Geladen: ${collectedSamples.length} Werte | ${loaded.modes.join(', ')}`);
+        renderTimeSpectrogram(collectedSamples.slice());
+      } catch (error) {
+        setStatus(`Laden fehlgeschlagen: ${error.message || error}`, true);
+      }
+    }
+
+    loadBtn.addEventListener('click', () => {
+      loadFileInput.click();
+    });
+
+    loadFileInput.addEventListener('change', (event) => {
+      const fileList = event.target.files;
+      loadSelectedFiles(fileList);
+    });
+
+    // Tab navigation
+    const mainTab = document.getElementById('mainTab');
+    const testDataTab = document.getElementById('testDataTab');
+    const mainTabButton = document.getElementById('mainTabButton');
+    const testDataTabButton = document.getElementById('testDataTabButton');
+
+    function activateTab(tabName) {
+      const showMain = tabName === 'main';
+      mainTab.classList.toggle('hidden', !showMain);
+      testDataTab.classList.toggle('hidden', showMain);
+      mainTabButton.classList.toggle('active', showMain);
+      testDataTabButton.classList.toggle('active', !showMain);
+    }
+
+    mainTabButton.addEventListener('click', () => activateTab('main'));
+    testDataTabButton.addEventListener('click', () => activateTab('test'));
+
+    // Test data components
+    const testComponentList = document.getElementById('testComponentList');
+    const addTestComponentBtn = document.getElementById('addTestComponent');
+    const generateTestDataBtn = document.getElementById('generateTestData');
+    const testSampleCountInput = document.getElementById('testSampleCount');
+
+    function createTestComponent(magnitude = 100, periodInSamples = 86) {
+      const row = document.createElement('div');
+      row.className = 'test-data-row';
+
+      const magnitudeLabel = document.createElement('label');
+      magnitudeLabel.className = 'input-row';
+      magnitudeLabel.appendChild(document.createTextNode('Magnitude '));
+      const magnitudeInput = document.createElement('input');
+      magnitudeInput.type = 'number';
+      magnitudeInput.step = 'any';
+      magnitudeInput.value = String(magnitude);
+      magnitudeLabel.appendChild(magnitudeInput);
+
+      const periodLabel = document.createElement('label');
+      periodLabel.className = 'input-row';
+      periodLabel.appendChild(document.createTextNode('Periodenlänge (Samples) '));
+      const periodInput = document.createElement('input');
+      periodInput.type = 'number';
+      periodInput.min = '2';
+      periodInput.step = '1';
+      periodInput.value = String(periodInSamples);
+      periodLabel.appendChild(periodInput);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'secondary';
+      removeBtn.textContent = 'Entfernen';
+      removeBtn.addEventListener('click', () => row.remove());
+
+      row.appendChild(magnitudeLabel);
+      row.appendChild(periodLabel);
+      row.appendChild(removeBtn);
+      testComponentList.appendChild(row);
+    }
+
+    addTestComponentBtn.addEventListener('click', () => createTestComponent());
+
+    generateTestDataBtn.addEventListener('click', () => {
+      const sampleCount = Number(testSampleCountInput.value);
+      if (!Number.isFinite(sampleCount) || sampleCount < 16) {
+        setStatus('Mindestens 16 Samples für Testdaten eingeben.', true);
+        return;
+      }
+
+      const components = Array.from(testComponentList.querySelectorAll('.test-data-row')).map(row => {
+        const inputs = row.querySelectorAll('input');
+        return {
+          magnitude: Number(inputs[0].value),
+          frequencySamples: Number(inputs[1].value)
+        };
+      });
+
+      collectedSamples = TestDataTools.generate(Math.floor(sampleCount), components);
+      captureActive = false;
+      bluetoothReceiver.resetBuffer();
+      saveBtn.disabled = false;
+      sampleCountEl.textContent = String(collectedSamples.length);
+      activateTab('main');
+      setStatus(`Testdaten erzeugt: ${collectedSamples.length} Samples, ${components.length} Sinuskomponenten`);
+      renderTimeSpectrogram(collectedSamples.slice());
+    });
+
+    createTestComponent(100, 86);
+    createTestComponent(50, 172);
   </script>
 </body>
 </html>
