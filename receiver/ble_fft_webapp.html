@@ -97,6 +97,40 @@
       font: inherit;
     }
 
+    .input-row input.vmd-switch {
+      appearance: none;
+      width: 40px;
+      height: 22px;
+      padding: 0;
+      border-radius: 11px;
+      background: #475569;
+      cursor: pointer;
+    }
+
+    .input-row input.vmd-switch::before {
+      content: '';
+      display: block;
+      width: 16px;
+      height: 16px;
+      margin: 2px;
+      border-radius: 50%;
+      background: #e5e7eb;
+      transition: transform 0.15s;
+    }
+
+    .input-row input.vmd-switch:checked {
+      background: #34d399;
+    }
+
+    .input-row input.vmd-switch:checked::before {
+      transform: translateX(18px);
+    }
+
+    .input-row input.vmd-switch:focus-visible {
+      outline: 2px solid #60a5fa;
+      outline-offset: 2px;
+    }
+
     .status {
       font-size: 14px;
       color: var(--muted);
@@ -201,6 +235,7 @@
     <div class="tabs">
       <button id="mainTabButton" class="tab-button active" type="button">Haupttab</button>
       <button id="rawTabButton" class="tab-button" type="button">Rohdaten</button>
+      <button id="vmdTabButton" class="tab-button" type="button">VMD</button>
       <button id="testDataTabButton" class="tab-button" type="button">Testdaten</button>
     </div>
 
@@ -264,6 +299,31 @@
       </div>
     </section>
 
+    <section id="vmdTab" class="tab-content hidden">
+      <div class="toolbar">
+        <label class="input-row" for="vmdStart">Startsample
+          <input id="vmdStart" type="number" min="0" step="1" value="0" />
+        </label>
+        <label class="input-row" for="vmdLength">Anzahl Samples
+          <input id="vmdLength" type="number" min="2" max="65536" step="1" value="4096" />
+        </label>
+        <label class="input-row" for="vmdModes">Moden
+          <input id="vmdModes" type="number" min="1" max="10" step="1" value="3" />
+        </label>
+        <label class="input-row" for="vmdAlpha">Alpha
+          <input id="vmdAlpha" type="number" min="1" step="1" value="2000" />
+        </label>
+        <label class="input-row" for="vmdDc">DC fixieren
+          <input id="vmdDc" class="vmd-switch" type="checkbox" role="switch" checked />
+        </label>
+        <button id="vmdRun" type="button">VMD berechnen</button>
+        <button id="vmdDownload" class="secondary" type="button" disabled>Moden als CSV speichern</button>
+      </div>
+      <p class="meta">Variational Mode Decomposition des ausgewählten Rohdaten-Ausschnitts (links nach rechts: Zeit). Bei aktiviertem DC ist die Zentralfrequenz der ersten Mode auf 0 Hz fixiert. Abtastrate: 860 Hz; Tau: 0; maximal 500 Iterationen.</p>
+      <p id="vmdStatus" class="status" role="status">Bitte zuerst Daten erfassen, laden oder erzeugen.</p>
+      <div id="vmdResults" class="grid"></div>
+    </section>
+
     <div class="tab-content hidden" id="testDataTab">
       <div class="test-data-panel">
         <div class="test-data-actions">
@@ -281,6 +341,7 @@
 
   <script src="js/bin_gz.js"></script>
   <script src="js/fft.js"></script>
+  <script src="js/vmd.js"></script>
   <script src="js/bluetooth.js"></script>
   <script src="js/test_data.js"></script>
   <script>
@@ -339,6 +400,9 @@
     }
 
     function appendSamples(samples) {
+      // Appending leaves existing sample indices unchanged; only truncating
+      // previously collected samples can invalidate a selected VMD range.
+      if (collectedSamples.length > CAPTURE_SAMPLES) invalidateVmd();
       collectedSamples.push(...samples);
       if (collectedSamples.length > CAPTURE_SAMPLES) {
         collectedSamples = collectedSamples.slice(0, CAPTURE_SAMPLES);
@@ -550,6 +614,7 @@
       }
 
       captureActive = true;
+      invalidateVmd();
       captureBtn.disabled = true;
       saveBtn.disabled = true;
       collectedSamples = [];
@@ -960,6 +1025,7 @@
           return;
         }
         collectedSamples = loaded.values;
+        invalidateVmd();
         captureActive = false;
         bluetoothReceiver.resetBuffer();
         saveBtn.disabled = false;
@@ -981,6 +1047,8 @@
 
     const rawTab = document.getElementById('rawTab');
     const rawTabButton = document.getElementById('rawTabButton');
+    const vmdTab = document.getElementById('vmdTab');
+    const vmdTabButton = document.getElementById('vmdTabButton');
     const rawCanvas = document.getElementById('rawCanvas');
     const rawCtx = rawCanvas.getContext('2d');
     const rawHoverInfoEl = document.getElementById('rawHoverInfo');
@@ -1223,16 +1291,136 @@
     function activateTab(tabName) {
       mainTab.classList.toggle('hidden', tabName !== 'main');
       rawTab.classList.toggle('hidden', tabName !== 'raw');
+      vmdTab.classList.toggle('hidden', tabName !== 'vmd');
       testDataTab.classList.toggle('hidden', tabName !== 'test');
       mainTabButton.classList.toggle('active', tabName === 'main');
       rawTabButton.classList.toggle('active', tabName === 'raw');
+      vmdTabButton.classList.toggle('active', tabName === 'vmd');
       testDataTabButton.classList.toggle('active', tabName === 'test');
       if (tabName === 'raw') rawAutoscale();
     }
 
     mainTabButton.addEventListener('click', () => activateTab('main'));
     rawTabButton.addEventListener('click', () => activateTab('raw'));
+    vmdTabButton.addEventListener('click', () => activateTab('vmd'));
     testDataTabButton.addEventListener('click', () => activateTab('test'));
+
+    const vmdStatus = document.getElementById('vmdStatus');
+    const vmdResults = document.getElementById('vmdResults');
+    const vmdRun = document.getElementById('vmdRun');
+    const vmdDownload = document.getElementById('vmdDownload');
+    let vmdRevision = 0;
+    let vmdResult = null;
+
+    function invalidateVmd() {
+      vmdRevision++;
+      vmdResult = null;
+      vmdDownload.disabled = true;
+      vmdResults.replaceChildren();
+      vmdStatus.textContent = 'Daten oder Einstellungen geändert. VMD bei Bedarf erneut berechnen.';
+    }
+
+    for (const id of ['vmdStart', 'vmdLength', 'vmdModes', 'vmdAlpha', 'vmdDc']) {
+      document.getElementById(id).addEventListener('change', invalidateVmd);
+    }
+
+    function drawVmdMode(canvas, samples) {
+      const context = canvas.getContext('2d');
+      const width = canvas.width;
+      const height = canvas.height;
+      let peak = 0;
+      for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+      peak = peak || 1;
+      context.fillStyle = '#0f172a';
+      context.fillRect(0, 0, width, height);
+      context.strokeStyle = '#38bdf8';
+      context.beginPath();
+      if (samples.length <= width) {
+        for (let i = 0; i < samples.length; i++) {
+          const x = i * (width - 1) / (samples.length - 1);
+          const y = height / 2 - samples[i] / peak * (height / 2 - 5);
+          if (i === 0) context.moveTo(x, y); else context.lineTo(x, y);
+        }
+        context.stroke();
+        return;
+      }
+      const columns = Math.min(width, samples.length);
+      for (let x = 0; x < columns; x++) {
+        const start = Math.floor(x * samples.length / columns);
+        const end = Math.floor((x + 1) * samples.length / columns);
+        let min = Infinity;
+        let max = -Infinity;
+        for (let i = start; i < end; i++) {
+          min = Math.min(min, samples[i]);
+          max = Math.max(max, samples[i]);
+        }
+        const px = columns === 1 ? 0 : x * (width - 1) / (columns - 1);
+        context.moveTo(px, height / 2 - max / peak * (height / 2 - 5));
+        context.lineTo(px, height / 2 - min / peak * (height / 2 - 5));
+      }
+      context.stroke();
+    }
+
+    vmdRun.addEventListener('click', async () => {
+      const start = Number(document.getElementById('vmdStart').value);
+      const length = Number(document.getElementById('vmdLength').value);
+      const modes = Number(document.getElementById('vmdModes').value);
+      const alpha = Number(document.getElementById('vmdAlpha').value);
+      const dc = document.getElementById('vmdDc').checked;
+      if (captureActive || !Number.isInteger(start) || start < 0 ||
+          !Number.isInteger(length) || length < 2 || length > 65536 ||
+          start + length > collectedSamples.length ||
+          !Number.isInteger(modes) || modes < 1 || modes > 10 ||
+          !Number.isFinite(alpha) || alpha < 1) {
+        vmdStatus.textContent = 'Ungültige Parameter oder zu wenige Daten. Während der Aufnahme ist keine VMD möglich.';
+        return;
+      }
+      invalidateVmd();
+      const revision = vmdRevision;
+      const samples = collectedSamples.slice(start, start + length);
+      vmdRun.disabled = true;
+      vmdStatus.textContent = 'VMD wird berechnet ...';
+      try {
+        const result = await VmdTools.decompose(samples, {
+          modes, alpha, dc, shouldCancel: () => revision !== vmdRevision
+        });
+        if (revision !== vmdRevision) return;
+        vmdResult = { ...result, start };
+        result.modes.forEach((mode, index) => {
+          const panel = document.createElement('div');
+          panel.className = 'panel';
+          const title = document.createElement('p');
+          let peak = 0;
+          for (const value of mode) peak = Math.max(peak, Math.abs(value));
+          title.textContent = `Mode ${index + 1} | Zentralfrequenz: ${(result.frequencies[index] * SAMPLE_RATE_HZ).toFixed(2)} Hz | Max. Betrag: ${peak.toFixed(2)}`;
+          const canvas = document.createElement('canvas');
+          canvas.width = 1000;
+          canvas.height = 180;
+          canvas.style.height = '180px';
+          panel.append(title, canvas);
+          vmdResults.appendChild(panel);
+          drawVmdMode(canvas, mode);
+        });
+        vmdDownload.disabled = false;
+        vmdStatus.textContent = result.converged
+          ? `VMD abgeschlossen nach ${result.iterations} Iterationen. Ausschnitt: Sample ${start} bis ${start + length - 1}.`
+          : `VMD nach ${result.iterations} Iterationen beendet; Konvergenz nicht erreicht. Ergebnisse sind Näherungen.`;
+      } catch (error) {
+        vmdStatus.textContent = `VMD fehlgeschlagen: ${error.message || error}`;
+      } finally {
+        vmdRun.disabled = false;
+      }
+    });
+
+    vmdDownload.addEventListener('click', () => {
+      if (!vmdResult) return;
+      const lines = [`sample,zeit_s,${vmdResult.modes.map((_, i) => `mode_${i + 1}`).join(',')}`];
+      for (let i = 0; i < vmdResult.modes[0].length; i++) {
+        const sample = vmdResult.start + i;
+        lines.push([sample, sample / SAMPLE_RATE_HZ, ...vmdResult.modes.map(mode => mode[i])].join(','));
+      }
+      downloadBlob(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }), 'vmd_moden.csv');
+    });
 
     const testComponentList = document.getElementById('testComponentList');
     const addTestComponentBtn = document.getElementById('addTestComponent');
@@ -1288,6 +1476,7 @@
       });
 
       collectedSamples = TestDataTools.generate(Math.floor(sampleCount), components);
+      invalidateVmd();
       captureActive = false;
       bluetoothReceiver.resetBuffer();
       saveBtn.disabled = false;
