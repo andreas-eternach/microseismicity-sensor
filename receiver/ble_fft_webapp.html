@@ -159,6 +159,10 @@
       border-radius: 10px;
     }
 
+    #fftCanvas, #rawCanvas {
+      touch-action: none;
+    }
+
     .meta {
       display: flex;
       flex-wrap: wrap;
@@ -279,6 +283,7 @@
     <div class="grid">
       <div class="panel">
         <canvas id="fftCanvas" width="1000" height="420"></canvas>
+        <p class="meta">Zum Zoomen einen Bereich mit Maus oder Finger aufziehen; Tippen zeigt den Wert. Farbskala: Blau über Gelb zu Rot; Rot entspricht dem Clipping-Wert.</p>
         <div class="meta">
           <span>Abtastrate: <strong id="sampleRate">860 Hz</strong></span>
           <span>Fenster: <strong id="windowSize">1024</strong></span>
@@ -296,7 +301,7 @@
         <button id="rawZoomInBtn" class="secondary" type="button">Zoom +</button>
         <button id="rawZoomOutBtn" class="secondary" type="button">Zoom −</button>
         <button id="rawAutoscaleBtn" class="secondary" type="button">Autoskalierung / Zurücksetzen</button>
-        <span>Rechteck ziehen oder Mausrad zum Zoomen, Doppelklick = Autoskalierung</span>
+        <span>Rechteck mit Maus oder Finger ziehen; Tippen zeigt den Wert. Mausrad zum Zoomen, Doppelklick = Autoskalierung.</span>
       </div>
       <div class="panel">
         <canvas id="rawCanvas" width="1000" height="420"></canvas>
@@ -316,18 +321,18 @@
           <input id="vmdLength" type="number" min="2" max="65536" step="1" value="4096" />
         </label>
         <label class="input-row" for="vmdModes">Moden
-          <input id="vmdModes" type="number" min="1" max="10" step="1" value="3" />
+          <input id="vmdModes" type="number" min="1" max="10" step="1" value="5" />
         </label>
         <label class="input-row" for="vmdAlpha">Alpha
           <input id="vmdAlpha" type="number" min="1" step="1" value="2000" />
         </label>
         <label class="input-row" for="vmdDc">DC fixieren
-          <input id="vmdDc" class="vmd-switch" type="checkbox" role="switch" checked />
+          <input id="vmdDc" class="vmd-switch" type="checkbox" role="switch" />
         </label>
         <button id="vmdRun" type="button">VMD berechnen</button>
         <button id="vmdDownload" class="secondary" type="button" disabled>Moden als CSV speichern</button>
       </div>
-      <p class="meta">Variational Mode Decomposition des ausgewählten Rohdaten-Ausschnitts (links nach rechts: Zeit). Bei aktiviertem DC ist die Zentralfrequenz der ersten Mode auf 0 Hz fixiert. Abtastrate: 860 Hz; Tau: 0; maximal 500 Iterationen.</p>
+      <p class="meta">Der im Haupttab sichtbare Zeitbereich wird als Rohdaten-Ausschnitt übernommen. Für die VMD sind maximal 65536 Samples möglich; bei einem größeren Ausschnitt bitte den Zeitbereich verkleinern. Bei aktiviertem DC ist die Zentralfrequenz der ersten Mode auf 0 Hz fixiert. Abtastrate: 860 Hz; Tau: 0; maximal 500 Iterationen.</p>
       <p id="vmdStatus" class="status" role="status">Bitte zuerst Daten erfassen, laden oder erzeugen.</p>
       <div id="vmdResults" class="grid"></div>
     </section>
@@ -614,9 +619,9 @@
           if (bluetoothReceiver.characteristic) bluetoothReceiver.handleDisconnect();
           throw new Error('Verbindung während der Einrichtung getrennt.');
         }
-        captureBtn.disabled = false;
         inputPairSelect.disabled = false;
         switchInputPairBtn.disabled = false;
+        captureOneMinute();
       } catch (error) {
         const details = error && error.name ? `${error.name}: ${error.message || error}` : `${error}`;
         setStatus(`Verbindung fehlgeschlagen: ${details}`, true);
@@ -639,7 +644,7 @@
       }
     }
 
-    async function captureOneMinute() {
+    function captureOneMinute() {
       if (!bluetoothReceiver.characteristic || !bluetoothReceiver.device) {
         setStatus('Bitte zuerst verbinden.', true);
         return;
@@ -653,7 +658,7 @@
       bluetoothReceiver.resetBuffer();
       sampleCountEl.textContent = '0';
       captureStartTime = performance.now();
-      setStatus('Sammle 20 Sekunden Daten...');
+      setStatus(`Sammle ${CAPTURE_SAMPLES} Samples (ca. ${CAPTURE_SECONDS} Sekunden)...`);
     }
 
     function rectangularWindow(n) {
@@ -693,20 +698,12 @@
 
     function colorForIntensity(v) {
       const value = Math.max(0, Math.min(1, v));
-      if (value < 0.25) {
-        const t = value / 0.25;
-        return `rgb(${Math.floor(15 + 30 * t)}, ${Math.floor(23 + 70 * t)}, ${Math.floor(42 + 120 * t)})`;
-      }
       if (value < 0.5) {
-        const t = (value - 0.25) / 0.25;
-        return `rgb(${Math.floor(45 + 40 * t)}, ${Math.floor(93 + 80 * t)}, ${Math.floor(162 + 70 * t)})`;
+        const t = value * 2;
+        return `rgb(${Math.round(15 + 240 * t)}, ${Math.round(23 + 232 * t)}, ${Math.round(128 * (1 - t))})`;
       }
-      if (value < 0.75) {
-        const t = (value - 0.5) / 0.25;
-        return `rgb(${Math.floor(85 + 120 * t)}, ${Math.floor(173 + 70 * t)}, ${Math.floor(232 - 120 * t)})`;
-      }
-      const t = (value - 0.75) / 0.25;
-      return `rgb(${Math.floor(205 + 45 * t)}, ${Math.floor(243 - 70 * t)}, ${Math.floor(112 - 95 * t)})`;
+      const t = (value - 0.5) * 2;
+      return `rgb(255, ${Math.round(255 * (1 - t))}, 0)`;
     }
 
     function cacheKeyForSamples(samples) {
@@ -733,11 +730,19 @@
       return { frames, windowSize, hopSize, bins: frames[0]?.length || 0 };
     }
 
+    function visibleSpectrogramRange() {
+      const fStart = Math.floor(zoomView.frequencyMin * lastSpectrogram.bins);
+      const fEnd = Math.ceil(zoomView.frequencyMax * lastSpectrogram.bins);
+      const tStart = Math.floor(zoomView.timeMin * lastSpectrogram.frames.length);
+      const tEnd = Math.ceil(zoomView.timeMax * lastSpectrogram.frames.length);
+      return { fStart, fEnd, tStart, tEnd };
+    }
+
     function renderSpectrogramView() {
       if (!lastSpectrogram) return;
 
       const clipping = getClippingFromInput();
-      const { frames, windowSize, hopSize, bins } = lastSpectrogram;
+      const { frames, windowSize, hopSize } = lastSpectrogram;
       const width = fftCanvas.width;
       const height = fftCanvas.height;
       const padding = 40;
@@ -749,10 +754,7 @@
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(0, 0, width, height);
 
-      const fStart = Math.floor(zoomView.frequencyMin * bins);
-      const fEnd = Math.ceil(zoomView.frequencyMax * bins);
-      const tStart = Math.floor(zoomView.timeMin * frames.length);
-      const tEnd = Math.ceil(zoomView.timeMax * frames.length);
+      const { fStart, fEnd, tStart, tEnd } = visibleSpectrogramRange();
       const visibleBins = Math.max(1, fEnd - fStart);
       const visibleFrames = Math.max(1, tEnd - tStart);
 
@@ -840,6 +842,7 @@
 
       lastSpectrogram = cached;
       zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      syncVmdRangeFromZoom();
       crosshair = null;
       renderSpectrogramView();
     }
@@ -861,6 +864,14 @@
       return {
         x: (point.x - p) / gx,
         y: (point.y - p) / gy
+      };
+    }
+
+    function clampSpectrogramSelectionPoint(point) {
+      const { padding, graphWidth, graphHeight } = lastSpectrogram;
+      return {
+        x: Math.max(padding, Math.min(padding + graphWidth, point.x)),
+        y: Math.max(padding, Math.min(padding + graphHeight, point.y))
       };
     }
 
@@ -888,10 +899,11 @@
         };
       }
       crosshair = null;
+      syncVmdRangeFromZoom();
       renderSpectrogramView();
     }
 
-    function handleSpectrogramMouseMove(event) {
+    function updateSpectrogramHover(event) {
       if (!lastSpectrogram) return;
       const point = canvasPointFromEvent(event);
       crosshair = point;
@@ -903,12 +915,9 @@
         return;
       }
 
-      const binFloat = zoomView.frequencyMin * lastSpectrogram.bins
-        + graphPoint.x * (zoomView.frequencyMax - zoomView.frequencyMin) * lastSpectrogram.bins;
-      const frameFloat = zoomView.timeMin * lastSpectrogram.frames.length
-        + (1 - graphPoint.y) * (zoomView.timeMax - zoomView.timeMin) * lastSpectrogram.frames.length;
-      const bin = Math.max(0, Math.min(lastSpectrogram.bins - 1, Math.floor(binFloat)));
-      const frame = Math.max(0, Math.min(lastSpectrogram.frames.length - 1, Math.floor(frameFloat)));
+      const { fStart, fEnd, tStart, tEnd } = visibleSpectrogramRange();
+      const bin = Math.min(fEnd - 1, fStart + Math.floor(graphPoint.x * (fEnd - fStart)));
+      const frame = Math.min(tEnd - 1, tStart + Math.floor(graphPoint.y * (tEnd - tStart)));
       const frequency = bin * (SAMPLE_RATE_HZ / 2) / Math.max(1, lastSpectrogram.bins - 1);
       const visibleDuration = (zoomView.timeMax - zoomView.timeMin)
         * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
@@ -916,53 +925,67 @@
       const startTime = zoomView.timeMin
         * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
         / SAMPLE_RATE_HZ;
-      const time = startTime + (1 - graphPoint.y) * visibleDuration;
+      const time = startTime + graphPoint.y * visibleDuration;
 
       hoverInfoEl.textContent = `${frequency.toFixed(1)} Hz | ${time.toFixed(3)} s | ${lastSpectrogram.frames[frame][bin].toFixed(1)} Magnitude`;
       renderSpectrogramView();
     }
 
-    fftCanvas.addEventListener('mousedown', event => {
-      if (event.button !== 0) return;
-      const point = canvasPointFromEvent(event);
+    fftCanvas.addEventListener('pointerdown', event => {
+      if (!lastSpectrogram || dragSelection || event.isPrimary === false || event.button !== 0) return;
+      const point = clampSpectrogramSelectionPoint(canvasPointFromEvent(event));
       const graphPoint = normalizedGraphPoint(point);
       if (!graphPoint) return;
 
+      fftCanvas.setPointerCapture(event.pointerId);
       dragSelection = {
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        moved: false,
         start: point,
         current: point,
         graphStart: graphPoint,
         graphCurrent: graphPoint
       };
       crosshair = null;
+      hoverInfoEl.textContent = '-';
       renderSpectrogramView();
     });
 
-    fftCanvas.addEventListener('mousemove', event => {
+    fftCanvas.addEventListener('pointermove', event => {
       if (!dragSelection) {
-        handleSpectrogramMouseMove(event);
+        if (event.pointerType !== 'touch') updateSpectrogramHover(event);
         return;
       }
+      if (event.pointerId !== dragSelection.pointerId) return;
 
-      const point = canvasPointFromEvent(event);
+      if (dragSelection.pointerType === 'touch' &&
+          Math.hypot(event.clientX - dragSelection.startClientX, event.clientY - dragSelection.startClientY) > 10) {
+        dragSelection.moved = true;
+      }
+      const point = clampSpectrogramSelectionPoint(canvasPointFromEvent(event));
       const graphPoint = normalizedGraphPoint(point);
-      if (!graphPoint) return;
       dragSelection.current = point;
       dragSelection.graphCurrent = graphPoint;
       crosshair = null;
       renderSpectrogramView();
     });
 
-    fftCanvas.addEventListener('mouseup', event => {
-      if (!dragSelection || event.button !== 0) return;
+    fftCanvas.addEventListener('pointerup', event => {
+      if (!dragSelection || event.pointerId !== dragSelection.pointerId || event.button !== 0) return;
 
-      const point = canvasPointFromEvent(event);
-      const graphPoint = normalizedGraphPoint(point);
-      if (!graphPoint) {
+      const isTap = dragSelection.pointerType === 'touch' && !dragSelection.moved &&
+        Math.hypot(event.clientX - dragSelection.startClientX, event.clientY - dragSelection.startClientY) <= 10;
+      if (isTap) {
         dragSelection = null;
-        renderSpectrogramView();
+        updateSpectrogramHover(event);
         return;
       }
+
+      const point = clampSpectrogramSelectionPoint(canvasPointFromEvent(event));
+      const graphPoint = normalizedGraphPoint(point);
 
       const startX = dragSelection.graphStart.x;
       const startY = dragSelection.graphStart.y;
@@ -990,15 +1013,25 @@
       zoomView = {
         frequencyMin: oldFrequencyMin + oldFrequencyWidth * relativeXMin,
         frequencyMax: oldFrequencyMin + oldFrequencyWidth * relativeXMax,
-        timeMin: oldTimeMin + oldTimeWidth * (1 - relativeYMax),
-        timeMax: oldTimeMin + oldTimeWidth * (1 - relativeYMin)
+        timeMin: oldTimeMin + oldTimeWidth * relativeYMin,
+        timeMax: oldTimeMin + oldTimeWidth * relativeYMax
       };
       crosshair = null;
+      syncVmdRangeFromZoom();
       renderSpectrogramView();
     });
 
-    fftCanvas.addEventListener('mouseleave', () => {
-      if (dragSelection) return;
+    function cancelSpectrogramSelection(event) {
+      if (!dragSelection || event.pointerId !== dragSelection.pointerId) return;
+      dragSelection = null;
+      renderSpectrogramView();
+    }
+
+    fftCanvas.addEventListener('pointercancel', cancelSpectrogramSelection);
+    fftCanvas.addEventListener('lostpointercapture', cancelSpectrogramSelection);
+
+    fftCanvas.addEventListener('pointerleave', event => {
+      if (dragSelection || event.pointerType === 'touch') return;
       crosshair = null;
       hoverInfoEl.textContent = '-';
       renderSpectrogramView();
@@ -1021,6 +1054,7 @@
     document.getElementById('zoomResetBtn').addEventListener('click', () => {
       zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
       crosshair = null;
+      syncVmdRangeFromZoom();
       renderSpectrogramView();
     });
 
@@ -1134,6 +1168,14 @@
     function rawInsideGraph(p) {
       const { w, h } = rawGeometry();
       return p.x >= RAW_PAD.left && p.x <= RAW_PAD.left + w && p.y >= RAW_PAD.top && p.y <= RAW_PAD.top + h;
+    }
+
+    function clampRawSelectionPoint(p) {
+      const { w, h } = rawGeometry();
+      return {
+        x: Math.max(RAW_PAD.left, Math.min(RAW_PAD.left + w, p.x)),
+        y: Math.max(RAW_PAD.top, Math.min(RAW_PAD.top + h, p.y))
+      };
     }
 
     function rawPoint(event) {
@@ -1256,37 +1298,63 @@
       return { x: (rawView.xMin + rawView.xMax) / 2, y: (rawView.yMin + rawView.yMax) / 2 };
     }
 
-    rawCanvas.addEventListener('mousedown', event => {
-      if (event.button !== 0) return;
-      const p = rawPoint(event);
-      if (!rawInsideGraph(p)) return;
-      rawDrag = { start: p, current: p };
-      rawCrosshair = null;
-    });
-
-    rawCanvas.addEventListener('mousemove', event => {
-      const p = rawPoint(event);
-      if (rawDrag) {
-        rawDrag.current = p;
+    function updateRawHover(p) {
+      rawCrosshair = p;
+      if (rawInsideGraph(p)) {
+        const d = rawFromPixel(p.x, p.y);
+        const idx = Math.max(0, Math.min(collectedSamples.length - 1, Math.round(d.x)));
+        rawHoverInfoEl.textContent = collectedSamples.length
+          ? `#${idx} | ${(idx / SAMPLE_RATE_HZ).toFixed(3)} s | ${collectedSamples[idx]}`
+          : '-';
       } else {
-        rawCrosshair = p;
-        if (rawInsideGraph(p)) {
-          const d = rawFromPixel(p.x, p.y);
-          const idx = Math.max(0, Math.min(collectedSamples.length - 1, Math.round(d.x)));
-          rawHoverInfoEl.textContent = collectedSamples.length
-            ? `#${idx} | ${(idx / SAMPLE_RATE_HZ).toFixed(3)} s | ${collectedSamples[idx]}`
-            : '-';
-        } else {
-          rawHoverInfoEl.textContent = '-';
-        }
+        rawHoverInfoEl.textContent = '-';
       }
+      renderRaw();
+    }
+
+    rawCanvas.addEventListener('pointerdown', event => {
+      if (rawDrag || event.isPrimary === false || event.button !== 0) return;
+      const p = clampRawSelectionPoint(rawPoint(event));
+      rawCanvas.setPointerCapture(event.pointerId);
+      rawDrag = {
+        pointerId: event.pointerId,
+        pointerType: event.pointerType,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        moved: false,
+        start: p,
+        current: p
+      };
+      rawCrosshair = null;
+      rawHoverInfoEl.textContent = '-';
       renderRaw();
     });
 
-    window.addEventListener('mouseup', event => {
-      if (!rawDrag || event.button !== 0) return;
+    rawCanvas.addEventListener('pointermove', event => {
+      if (!rawDrag) {
+        if (event.pointerType !== 'touch') updateRawHover(rawPoint(event));
+        return;
+      }
+      if (event.pointerId !== rawDrag.pointerId) return;
+      if (rawDrag.pointerType === 'touch' &&
+          Math.hypot(event.clientX - rawDrag.startClientX, event.clientY - rawDrag.startClientY) > 10) {
+        rawDrag.moved = true;
+      }
+      rawDrag.current = clampRawSelectionPoint(rawPoint(event));
+      renderRaw();
+    });
+
+    rawCanvas.addEventListener('pointerup', event => {
+      if (!rawDrag || event.pointerId !== rawDrag.pointerId || event.button !== 0) return;
+      const isTap = rawDrag.pointerType === 'touch' && !rawDrag.moved &&
+        Math.hypot(event.clientX - rawDrag.startClientX, event.clientY - rawDrag.startClientY) <= 10;
+      if (isTap) {
+        rawDrag = null;
+        updateRawHover(rawPoint(event));
+        return;
+      }
       const a = rawDrag.start;
-      const b = rawDrag.current;
+      const b = clampRawSelectionPoint(rawPoint(event));
       rawDrag = null;
       if (Math.abs(a.x - b.x) > 8 && Math.abs(a.y - b.y) > 8) {
         const p1 = rawFromPixel(Math.min(a.x, b.x), Math.max(a.y, b.y));
@@ -1296,10 +1364,20 @@
       renderRaw();
     });
 
-    rawCanvas.addEventListener('mouseleave', () => {
+    function cancelRawSelection(event) {
+      if (!rawDrag || event.pointerId !== rawDrag.pointerId) return;
+      rawDrag = null;
+      renderRaw();
+    }
+
+    rawCanvas.addEventListener('pointercancel', cancelRawSelection);
+    rawCanvas.addEventListener('lostpointercapture', cancelRawSelection);
+
+    rawCanvas.addEventListener('pointerleave', event => {
+      if (rawDrag || event.pointerType === 'touch') return;
       rawCrosshair = null;
       rawHoverInfoEl.textContent = '-';
-      if (!rawDrag) renderRaw();
+      renderRaw();
     });
 
     rawCanvas.addEventListener('dblclick', rawAutoscale);
@@ -1330,6 +1408,7 @@
       rawTabButton.classList.toggle('active', tabName === 'raw');
       vmdTabButton.classList.toggle('active', tabName === 'vmd');
       testDataTabButton.classList.toggle('active', tabName === 'test');
+      if (tabName === 'vmd') syncVmdRangeFromZoom();
       if (tabName === 'raw') rawAutoscale();
     }
 
@@ -1344,6 +1423,24 @@
     const vmdDownload = document.getElementById('vmdDownload');
     let vmdRevision = 0;
     let vmdResult = null;
+
+    function syncVmdRangeFromZoom() {
+      const sampleCount = collectedSamples.length;
+      if (sampleCount < 2) return;
+
+      const displayedSamples = lastSpectrogram
+        ? lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize
+        : sampleCount;
+      const start = Math.min(sampleCount - 2, Math.max(0, Math.floor(zoomView.timeMin * displayedSamples)));
+      const end = Math.min(sampleCount, Math.max(start + 2, Math.ceil(zoomView.timeMax * displayedSamples)));
+      const startInput = document.getElementById('vmdStart');
+      const lengthInput = document.getElementById('vmdLength');
+      const length = end - start;
+      if (startInput.value === String(start) && lengthInput.value === String(length)) return;
+      startInput.value = String(start);
+      lengthInput.value = String(length);
+      invalidateVmd();
+    }
 
     function invalidateVmd() {
       vmdRevision++;
@@ -1400,6 +1497,10 @@
       const modes = Number(document.getElementById('vmdModes').value);
       const alpha = Number(document.getElementById('vmdAlpha').value);
       const dc = document.getElementById('vmdDc').checked;
+      if (Number.isInteger(length) && length > 65536) {
+        vmdStatus.textContent = 'Der Ausschnitt ist zu groß. Bitte im Haupttab einen Zeitbereich mit höchstens 65536 Samples auswählen.';
+        return;
+      }
       if (captureActive || !Number.isInteger(start) || start < 0 ||
           !Number.isInteger(length) || length < 2 || length > 65536 ||
           start + length > collectedSamples.length ||
