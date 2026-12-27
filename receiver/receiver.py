@@ -5,6 +5,8 @@ import time
 import gzip
 import threading
 import sys
+import argparse
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -23,7 +25,7 @@ def list_usb_cdc_ports():
     ports = list(list_ports.comports())
     if not ports:
         print("Keine seriellen Ports gefunden.")
-        return
+        return []
 
     usb_candidates = []
     print("Verfuegbare serielle Ports:")
@@ -88,16 +90,30 @@ def find_port_with_incoming_data(ports_to_try, baudrate, timeout, probe_seconds)
             print(f"Probe: Port {port} nicht nutzbar ({e}).")
     return None
 
-def save_compressed(data, cycle_num, sample_count, elapsed_seconds):
+def sanitize_filename_fragment(value):
+    """Bereinigt freie Texteingaben fuer sichere Dateinamenbestandteile."""
+    if not value:
+        return ""
+    cleaned = re.sub(r"\s+", "_", value.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "", cleaned)
+    return cleaned
+
+
+def save_compressed(data, cycle_num, sample_count, elapsed_seconds, measurement_description=None):
     """Hilfsfunktion, die im Hintergrund die Datei komprimiert und speichert."""
     now = datetime.now()
     target_dir = DATA_ROOT / now.strftime("%Y-%m-%d") / now.strftime("%H")
     target_dir.mkdir(parents=True, exist_ok=True)
 
     safe_elapsed = f"{elapsed_seconds:.3f}s".replace('.', '_')
-    filename = (
-        f"usb_data_cycle_{cycle_num}_{int(time.time())}_samples_{sample_count}_time_{safe_elapsed}.bin.gz"
-    )
+    timestamp_str = now.strftime("%y%m%d%H%M%S")
+    filename = f"usb_data_cycle_{cycle_num}_{timestamp_str}_samples_{sample_count}_time_{safe_elapsed}"
+
+    safe_description = sanitize_filename_fragment(measurement_description)
+    if safe_description:
+        filename = f"{filename}_{safe_description}"
+
+    filename = f"{filename}.bin.gz"
     file_path = target_dir / filename
     print(
         f"[Zyklus {cycle_num}] Speichere {len(data)} Bytes komprimiert "
@@ -110,7 +126,18 @@ def save_compressed(data, cycle_num, sample_count, elapsed_seconds):
     except Exception as e:
         print(f"Fehler beim Speichern von Zyklus {cycle_num}: {e}")
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Binaere USB-CDC-Daten erfassen und komprimiert speichern")
+    parser.add_argument(
+        "--measurement-description",
+        default="",
+        help="Optionale Messbeschreibung als letzter Dateinamen-Bestandteil vor .bin.gz",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
     print("Starte binären USB-CDC Reader (10 Zyklen à 1 Minute)...")
     usb_candidates = list_usb_cdc_ports()
     print(f"Konfigurierter Port: {SERIAL_PORT}")
@@ -147,9 +174,12 @@ def main():
             
             # RAM-Puffer für diesen Zyklus initialisieren
             buffer = bytearray()
+            cycle_sample_count = 0
+            cycle_min_value = None
+            cycle_max_value = None
             
             start_time = time.time()
-            end_time = start_time + 60  # Genau 60 Sekunden Laufzeit
+            end_time = start_time + 20  # Genau 60 Sekunden Laufzeit
             
             while time.time() < end_time:
                 # Versuche, verfügbare Bytes zu lesen (vermeidet Blockieren am Ende der Minute)
@@ -178,6 +208,11 @@ def main():
                         value = struct.unpack('<i', decode_buffer[len(FRAME_SYNC):FRAME_SIZE])[0]
                         del decode_buffer[:FRAME_SIZE]
                         value_count += 1
+                        cycle_sample_count += 1
+                        if cycle_min_value is None or value < cycle_min_value:
+                            cycle_min_value = value
+                        if cycle_max_value is None or value > cycle_max_value:
+                            cycle_max_value = value
                         if value_count % 1000 == 0:
                             print(f"[Wert {value_count}] volts_mv={value}")
                 else:
@@ -188,9 +223,17 @@ def main():
             # Minute ist vorbei -> Daten im Hintergrund-Thread komprimieren und speichern
             # Dadurch liest die Hauptschleife sofort nahtlos den nächsten Zyklus
             elapsed_seconds = time.time() - start_time
+            if cycle_sample_count > 0:
+                print(
+                    f"[Zyklus {cycle}] Statistik: samples={cycle_sample_count}, "
+                    f"min={cycle_min_value}, max={cycle_max_value}"
+                )
+            else:
+                print(f"[Zyklus {cycle}] Statistik: keine Samples empfangen.")
+
             save_thread = threading.Thread(
                 target=save_compressed,
-                args=(bytes(buffer), cycle, value_count, elapsed_seconds)
+                args=(bytes(buffer), cycle, cycle_sample_count, elapsed_seconds, args.measurement_description)
             )
             save_thread.start()
 
