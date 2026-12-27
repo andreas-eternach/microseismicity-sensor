@@ -226,6 +226,9 @@
         Clipping
         <input id="clippingInput" type="number" min="1" max="100000" step="1" value="10000" />
       </label>
+      <button id="zoomInBtn" class="secondary" type="button">Zoom +</button>
+      <button id="zoomOutBtn" class="secondary" type="button">Zoom −</button>
+      <button id="zoomResetBtn" class="secondary" type="button">Zoom zurücksetzen</button>
       <div id="status" class="status">Nicht verbunden</div>
     </div>
 
@@ -291,6 +294,10 @@
     let captureStartTime = 0;
     let lastSpectrogram = null;
     let bluetoothReceiver = null;
+    let spectrogramCache = new Map();
+    let zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+    let crosshair = null;
+    let dragSelection = null;
 
     function isSecureContextForBluetooth() {
       // Web Bluetooth only works in secure contexts.
@@ -588,157 +595,356 @@
       return `rgb(${Math.floor(205 + 45 * t)}, ${Math.floor(243 - 70 * t)}, ${Math.floor(112 - 95 * t)})`;
     }
 
-    function renderTimeSpectrogram(samples) {
+    function cacheKeyForSamples(samples) {
       const requestedWindowSize = getWindowSizeFromInput();
-      const clipping = getClippingFromInput();
+      const windowSize = FftTools.effectiveNfft(samples.length, requestedWindowSize);
+      const windowKey = getWindowFunctionFromInput();
 
+      let hash = 2166136261;
+      const stride = Math.max(1, Math.floor(samples.length / 4096));
+      for (let i = 0; i < samples.length; i += stride) {
+        const value = Math.round(Number(samples[i]) || 0);
+        hash ^= value;
+        hash = Math.imul(hash, 16777619);
+      }
+      return `${samples.length}|${windowSize}|${windowKey}|257|${hash >>> 0}`;
+    }
+
+    function calculateSpectrogram(samples) {
+      const requestedWindowSize = getWindowSizeFromInput();
       const windowSize = FftTools.effectiveNfft(samples.length, requestedWindowSize);
       const hopSize = Math.max(1, windowSize - Math.floor(windowSize * 0.95));
-
       const detrended = removeDrift(samples, 257);
-      const pythonDisplayValues = Array.from(detrended, value => value * 10.0);
-      const frames = stftMagnitudes(pythonDisplayValues, windowSize, hopSize);
+      const frames = stftMagnitudes(detrended, windowSize, hopSize);
+      return { frames, windowSize, hopSize, bins: frames[0]?.length || 0 };
+    }
+
+    function renderSpectrogramView() {
+      if (!lastSpectrogram) return;
+
+      const clipping = getClippingFromInput();
+      const { frames, windowSize, hopSize, bins } = lastSpectrogram;
       const width = fftCanvas.width;
       const height = fftCanvas.height;
       const padding = 40;
       const graphWidth = width - padding * 2;
       const graphHeight = height - padding * 2;
+      const maxMagnitude = Math.max(1, clipping);
 
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(0, 0, width, height);
 
-      ctx.strokeStyle = 'rgba(148,163,184,0.4)';
+      const fStart = Math.floor(zoomView.frequencyMin * bins);
+      const fEnd = Math.ceil(zoomView.frequencyMax * bins);
+      const tStart = Math.floor(zoomView.timeMin * frames.length);
+      const tEnd = Math.ceil(zoomView.timeMax * frames.length);
+      const visibleBins = Math.max(1, fEnd - fStart);
+      const visibleFrames = Math.max(1, tEnd - tStart);
+
+      for (let tIndex = tStart; tIndex < tEnd; tIndex++) {
+        if (!frames[tIndex]) continue;
+        const ty = (tIndex - tStart) / visibleFrames;
+        const y0 = padding + ty * graphHeight;
+        const y1 = padding + ((tIndex - tStart + 1) / visibleFrames) * graphHeight;
+
+        for (let fIndex = fStart; fIndex < fEnd; fIndex++) {
+          const fx = (fIndex - fStart) / visibleBins;
+          const x0 = padding + fx * graphWidth;
+          const x1 = padding + ((fIndex - fStart + 1) / visibleBins) * graphWidth;
+          const clippedMagnitude = Math.min(frames[tIndex][fIndex] || 0, maxMagnitude);
+          ctx.fillStyle = colorForIntensity(clippedMagnitude / maxMagnitude);
+          ctx.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+        }
+      }
+
+      ctx.strokeStyle = 'rgba(148,163,184,0.5)';
       ctx.beginPath();
       ctx.moveTo(padding, padding);
       ctx.lineTo(padding, height - padding);
       ctx.lineTo(width - padding, height - padding);
       ctx.stroke();
 
-      const bins = frames[0].length;
-      const maxMagnitude = Math.max(1, clipping);
-
-      for (let t = 0; t < frames.length; t++) {
-        const y0 = padding + (t / Math.max(1, frames.length)) * graphHeight;
-        const y1 = padding + ((t + 1) / Math.max(1, frames.length)) * graphHeight;
-        const cellH = Math.max(1, y1 - y0);
-
-        for (let f = 0; f < bins; f++) {
-          const x0 = padding + (f / bins) * graphWidth;
-          const x1 = padding + ((f + 1) / bins) * graphWidth;
-          const cellW = Math.max(1, x1 - x0);
-          const clippedMagnitude = Math.min(frames[t][f], maxMagnitude);
-          const intensity = clippedMagnitude / maxMagnitude;
-          ctx.fillStyle = colorForIntensity(intensity);
-          ctx.fillRect(x0, y0, cellW, cellH);
-        }
-      }
-
       const totalDurationSec = (windowSize + Math.max(0, frames.length - 1) * hopSize) / SAMPLE_RATE_HZ;
+      const visibleDuration = (zoomView.timeMax - zoomView.timeMin) * totalDurationSec;
+      const startDuration = zoomView.timeMin * totalDurationSec;
+      const frequencyStart = zoomView.frequencyMin * (SAMPLE_RATE_HZ / 2);
+      const frequencyEnd = zoomView.frequencyMax * (SAMPLE_RATE_HZ / 2);
+
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '12px Arial';
-      ctx.fillText('0 Hz', padding, height - 8);
-      ctx.fillText(`${Math.floor(SAMPLE_RATE_HZ / 2)} Hz`, width - padding - 42, height - 8);
+      ctx.fillText(`${frequencyStart.toFixed(1)} Hz`, padding, height - 8);
+      ctx.fillText(`${frequencyEnd.toFixed(1)} Hz`, width - padding - 62, height - 8);
       ctx.fillText('Frequenz', width / 2 - 28, height - 8);
-      ctx.fillText('0 s', 8, padding + 4);
-      ctx.fillText(`${totalDurationSec.toFixed(1)} s`, 8, height - padding + 4);
-      ctx.fillText('Spektrogramm', width - padding - 80, padding + 12);
+      ctx.fillText(`${startDuration.toFixed(1)} s`, 8, padding + 4);
+      ctx.fillText(`${(startDuration + visibleDuration).toFixed(1)} s`, 8, height - padding + 4);
+
+      if (dragSelection) {
+        const x = Math.min(dragSelection.start.x, dragSelection.current.x);
+        const y = Math.min(dragSelection.start.y, dragSelection.current.y);
+        const width = Math.abs(dragSelection.current.x - dragSelection.start.x);
+        const height = Math.abs(dragSelection.current.y - dragSelection.start.y);
+        ctx.fillStyle = 'rgba(96,165,250,0.16)';
+        ctx.fillRect(x, y, width, height);
+        ctx.strokeStyle = 'rgba(96,165,250,0.95)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(x, y, width, height);
+        ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+      } else if (crosshair) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(crosshair.x, padding);
+        ctx.lineTo(crosshair.x, height - padding);
+        ctx.moveTo(padding, crosshair.y);
+        ctx.lineTo(width - padding, crosshair.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
       windowSizeEl.textContent = String(windowSize);
       windowFunctionValueEl.textContent = windowLabel(getWindowFunctionFromInput());
       clippingValueEl.textContent = String(clipping);
 
-      lastSpectrogram = {
-        frames,
-        bins,
-        windowSize,
-        hopSize,
-        maxMagnitude,
-        padding,
-        graphWidth,
-        graphHeight,
-        width,
-        height,
+      lastSpectrogram.padding = padding;
+      lastSpectrogram.graphWidth = graphWidth;
+      lastSpectrogram.graphHeight = graphHeight;
+      lastSpectrogram.width = width;
+      lastSpectrogram.height = height;
+      lastSpectrogram.clipping = clipping;
+    }
+
+    function renderTimeSpectrogram(samples) {
+      const cacheKey = cacheKeyForSamples(samples);
+      let cached = spectrogramCache.get(cacheKey);
+      if (!cached) {
+        cached = calculateSpectrogram(samples);
+        spectrogramCache.set(cacheKey, cached);
+      }
+
+      lastSpectrogram = cached;
+      zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      crosshair = null;
+      renderSpectrogramView();
+    }
+
+    function canvasPointFromEvent(event) {
+      const rect = fftCanvas.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) * (fftCanvas.width / rect.width),
+        y: (event.clientY - rect.top) * (fftCanvas.height / rect.height)
       };
     }
 
-    function handleSpectrogramHover(event) {
-      if (!lastSpectrogram || !lastSpectrogram.frames.length || !lastSpectrogram.bins) {
-        hoverInfoEl.textContent = '-';
-        return;
-      }
-
-      const rect = fftCanvas.getBoundingClientRect();
-      const sx = (event.clientX - rect.left) * (fftCanvas.width / rect.width);
-      const sy = (event.clientY - rect.top) * (fftCanvas.height / rect.height);
-
+    function normalizedGraphPoint(point) {
+      if (!lastSpectrogram) return null;
       const p = lastSpectrogram.padding;
       const gx = lastSpectrogram.graphWidth;
       const gy = lastSpectrogram.graphHeight;
+      if (point.x < p || point.x > p + gx || point.y < p || point.y > p + gy) return null;
+      return {
+        x: (point.x - p) / gx,
+        y: (point.y - p) / gy
+      };
+    }
 
-      if (sx < p || sx > p + gx || sy < p || sy > p + gy) {
+    function zoomAround(frequencyCenter, timeCenter, factor) {
+      const fWidth = (zoomView.frequencyMax - zoomView.frequencyMin) * factor;
+      const tWidth = (zoomView.timeMax - zoomView.timeMin) * factor;
+      if (fWidth > 1.0001 || tWidth > 1.0001) {
+        zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      } else {
+        let fMin = frequencyCenter - fWidth / 2;
+        let fMax = frequencyCenter + fWidth / 2;
+        let tMin = timeCenter - tWidth / 2;
+        let tMax = timeCenter + tWidth / 2;
+
+        if (fMin < 0) { fMax -= fMin; fMin = 0; }
+        if (fMax > 1) { fMin -= fMax - 1; fMax = 1; }
+        if (tMin < 0) { tMax -= tMin; tMin = 0; }
+        if (tMax > 1) { tMin -= tMax - 1; tMax = 1; }
+
+        zoomView = {
+          frequencyMin: Math.max(0, fMin),
+          frequencyMax: Math.min(1, fMax),
+          timeMin: Math.max(0, tMin),
+          timeMax: Math.min(1, tMax)
+        };
+      }
+      crosshair = null;
+      renderSpectrogramView();
+    }
+
+    function handleSpectrogramMouseMove(event) {
+      if (!lastSpectrogram) return;
+      const point = canvasPointFromEvent(event);
+      crosshair = point;
+      const graphPoint = normalizedGraphPoint(point);
+
+      if (!graphPoint) {
         hoverInfoEl.textContent = '-';
+        renderSpectrogramView();
         return;
       }
 
-      const fx = (sx - p) / gx;
-      const ty = (sy - p) / gy;
-      const bin = Math.min(lastSpectrogram.bins - 1, Math.max(0, Math.floor(fx * lastSpectrogram.bins)));
-      const frame = Math.min(lastSpectrogram.frames.length - 1, Math.max(0, Math.floor(ty * lastSpectrogram.frames.length)));
+      const binFloat = zoomView.frequencyMin * lastSpectrogram.bins
+        + graphPoint.x * (zoomView.frequencyMax - zoomView.frequencyMin) * lastSpectrogram.bins;
+      const frameFloat = zoomView.timeMin * lastSpectrogram.frames.length
+        + (1 - graphPoint.y) * (zoomView.timeMax - zoomView.timeMin) * lastSpectrogram.frames.length;
+      const bin = Math.max(0, Math.min(lastSpectrogram.bins - 1, Math.floor(binFloat)));
+      const frame = Math.max(0, Math.min(lastSpectrogram.frames.length - 1, Math.floor(frameFloat)));
+      const frequency = bin * (SAMPLE_RATE_HZ / 2) / Math.max(1, lastSpectrogram.bins - 1);
+      const visibleDuration = (zoomView.timeMax - zoomView.timeMin)
+        * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
+        / SAMPLE_RATE_HZ;
+      const startTime = zoomView.timeMin
+        * (lastSpectrogram.windowSize + Math.max(0, lastSpectrogram.frames.length - 1) * lastSpectrogram.hopSize)
+        / SAMPLE_RATE_HZ;
+      const time = startTime + (1 - graphPoint.y) * visibleDuration;
 
-      const magnitude = lastSpectrogram.frames[frame][bin];
-      const frequencyHz = bin * (SAMPLE_RATE_HZ / 2) / Math.max(1, lastSpectrogram.bins - 1);
-      const t0 = frame * lastSpectrogram.hopSize / SAMPLE_RATE_HZ;
-      const t1 = (frame * lastSpectrogram.hopSize + lastSpectrogram.windowSize) / SAMPLE_RATE_HZ;
-
-      hoverInfoEl.textContent = `${frequencyHz.toFixed(1)} Hz | ${t0.toFixed(2)}-${t1.toFixed(2)} s | ${magnitude.toFixed(1)}`;
+      hoverInfoEl.textContent = `${frequency.toFixed(1)} Hz | ${time.toFixed(3)} s | ${lastSpectrogram.frames[frame][bin].toFixed(1)} Magnitude`;
+      renderSpectrogramView();
     }
+
+    fftCanvas.addEventListener('mousedown', event => {
+      if (event.button !== 0) return;
+      const point = canvasPointFromEvent(event);
+      const graphPoint = normalizedGraphPoint(point);
+      if (!graphPoint) return;
+
+      dragSelection = {
+        start: point,
+        current: point,
+        graphStart: graphPoint,
+        graphCurrent: graphPoint
+      };
+      crosshair = null;
+      renderSpectrogramView();
+    });
+
+    fftCanvas.addEventListener('mousemove', event => {
+      if (!dragSelection) {
+        handleSpectrogramMouseMove(event);
+        return;
+      }
+
+      const point = canvasPointFromEvent(event);
+      const graphPoint = normalizedGraphPoint(point);
+      if (!graphPoint) return;
+      dragSelection.current = point;
+      dragSelection.graphCurrent = graphPoint;
+      crosshair = null;
+      renderSpectrogramView();
+    });
+
+    fftCanvas.addEventListener('mouseup', event => {
+      if (!dragSelection || event.button !== 0) return;
+
+      const point = canvasPointFromEvent(event);
+      const graphPoint = normalizedGraphPoint(point);
+      if (!graphPoint) {
+        dragSelection = null;
+        renderSpectrogramView();
+        return;
+      }
+
+      const startX = dragSelection.graphStart.x;
+      const startY = dragSelection.graphStart.y;
+      const endX = graphPoint.x;
+      const endY = graphPoint.y;
+      const widthSelected = Math.abs(endX - startX);
+      const heightSelected = Math.abs(endY - startY);
+
+      dragSelection = null;
+      if (widthSelected < 0.02 || heightSelected < 0.02) {
+        renderSpectrogramView();
+        return;
+      }
+
+      const relativeXMin = Math.min(startX, endX);
+      const relativeXMax = Math.max(startX, endX);
+      const relativeYMin = Math.min(startY, endY);
+      const relativeYMax = Math.max(startY, endY);
+
+      const oldFrequencyMin = zoomView.frequencyMin;
+      const oldFrequencyWidth = zoomView.frequencyMax - zoomView.frequencyMin;
+      const oldTimeMin = zoomView.timeMin;
+      const oldTimeWidth = zoomView.timeMax - zoomView.timeMin;
+
+      zoomView = {
+        frequencyMin: oldFrequencyMin + oldFrequencyWidth * relativeXMin,
+        frequencyMax: oldFrequencyMin + oldFrequencyWidth * relativeXMax,
+        timeMin: oldTimeMin + oldTimeWidth * (1 - relativeYMax),
+        timeMax: oldTimeMin + oldTimeWidth * (1 - relativeYMin)
+      };
+      crosshair = null;
+      renderSpectrogramView();
+    });
+
+    fftCanvas.addEventListener('mouseleave', () => {
+      if (dragSelection) return;
+      crosshair = null;
+      hoverInfoEl.textContent = '-';
+      renderSpectrogramView();
+    });
+
+    // Mausrad- und Doppelklick-Zoom sind zugunsten der Rechteckauswahl deaktiviert.
+
+    document.getElementById('zoomInBtn').addEventListener('click', () => {
+      const fCenter = (zoomView.frequencyMin + zoomView.frequencyMax) / 2;
+      const tCenter = (zoomView.timeMin + zoomView.timeMax) / 2;
+      zoomAround(fCenter, tCenter, 0.5);
+    });
+
+    document.getElementById('zoomOutBtn').addEventListener('click', () => {
+      const fCenter = (zoomView.frequencyMin + zoomView.frequencyMax) / 2;
+      const tCenter = (zoomView.timeMin + zoomView.timeMax) / 2;
+      zoomAround(fCenter, tCenter, 2);
+    });
+
+    document.getElementById('zoomResetBtn').addEventListener('click', () => {
+      zoomView = { frequencyMin: 0, frequencyMax: 1, timeMin: 0, timeMax: 1 };
+      crosshair = null;
+      renderSpectrogramView();
+    });
+
+    clippingInput.addEventListener('change', () => {
+      const clipping = getClippingFromInput();
+      clippingValueEl.textContent = String(clipping);
+      renderSpectrogramView();
+    });
+
+    windowSizeInput.addEventListener('change', () => {
+      const windowSize = getWindowSizeFromInput();
+      windowSizeEl.textContent = String(windowSize);
+      if (collectedSamples.length > 0 && !captureActive) renderTimeSpectrogram(collectedSamples.slice());
+    });
+
+    windowFunctionSelect.addEventListener('change', () => {
+      windowFunctionValueEl.textContent = windowLabel(getWindowFunctionFromInput());
+      if (collectedSamples.length > 0 && !captureActive) renderTimeSpectrogram(collectedSamples.slice());
+    });
 
     connectBtn.addEventListener('click', connectBluetooth);
     captureBtn.addEventListener('click', captureOneMinute);
     saveBtn.addEventListener('click', saveCapturedData);
-    windowSizeInput.addEventListener('change', () => {
-      const windowSize = getWindowSizeFromInput();
-      windowSizeEl.textContent = String(windowSize);
-      if (collectedSamples.length > 0 && !captureActive) {
-        renderTimeSpectrogram(collectedSamples.slice());
-      }
-    });
-    clippingInput.addEventListener('change', () => {
-      const clipping = getClippingFromInput();
-      clippingValueEl.textContent = String(clipping);
-      if (collectedSamples.length > 0 && !captureActive) {
-        renderTimeSpectrogram(collectedSamples.slice());
-      }
-    });
-    windowFunctionSelect.addEventListener('change', () => {
-      windowFunctionValueEl.textContent = windowLabel(getWindowFunctionFromInput());
-      if (collectedSamples.length > 0 && !captureActive) {
-        renderTimeSpectrogram(collectedSamples.slice());
-      }
-    });
-    fftCanvas.addEventListener('mousemove', handleSpectrogramHover);
-    fftCanvas.addEventListener('mouseleave', () => {
-      hoverInfoEl.textContent = '-';
-    });
 
     sampleRateEl.textContent = `${SAMPLE_RATE_HZ} Hz`;
     saveBtn.disabled = true;
-    renderTimeSpectrogram(new Array(430).fill(0));
 
     async function loadSelectedFiles(fileList) {
       if (!fileList || fileList.length === 0) return;
-
       try {
         const loaded = await BinGzTools.loadFiles(fileList);
         if (loaded.values.length === 0) {
           setStatus('Keine verwertbaren Int32-Werte geladen.', true);
           return;
         }
-
         collectedSamples = loaded.values;
         captureActive = false;
         bluetoothReceiver.resetBuffer();
-        captureBtn.disabled = false;
         saveBtn.disabled = false;
         sampleCountEl.textContent = String(collectedSamples.length);
         setStatus(`Geladen: ${collectedSamples.length} Werte | ${loaded.modes.join(', ')}`);
@@ -748,16 +954,9 @@
       }
     }
 
-    loadBtn.addEventListener('click', () => {
-      loadFileInput.click();
-    });
+    loadBtn.addEventListener('click', () => loadFileInput.click());
+    loadFileInput.addEventListener('change', event => loadSelectedFiles(event.target.files));
 
-    loadFileInput.addEventListener('change', (event) => {
-      const fileList = event.target.files;
-      loadSelectedFiles(fileList);
-    });
-
-    // Tab navigation
     const mainTab = document.getElementById('mainTab');
     const testDataTab = document.getElementById('testDataTab');
     const mainTabButton = document.getElementById('mainTabButton');
@@ -774,7 +973,6 @@
     mainTabButton.addEventListener('click', () => activateTab('main'));
     testDataTabButton.addEventListener('click', () => activateTab('test'));
 
-    // Test data components
     const testComponentList = document.getElementById('testComponentList');
     const addTestComponentBtn = document.getElementById('addTestComponent');
     const generateTestDataBtn = document.getElementById('generateTestData');
@@ -783,7 +981,6 @@
     function createTestComponent(magnitude = 100, periodInSamples = 86) {
       const row = document.createElement('div');
       row.className = 'test-data-row';
-
       const magnitudeLabel = document.createElement('label');
       magnitudeLabel.className = 'input-row';
       magnitudeLabel.appendChild(document.createTextNode('Magnitude '));
@@ -809,14 +1006,11 @@
       removeBtn.textContent = 'Entfernen';
       removeBtn.addEventListener('click', () => row.remove());
 
-      row.appendChild(magnitudeLabel);
-      row.appendChild(periodLabel);
-      row.appendChild(removeBtn);
+      row.append(magnitudeLabel, periodLabel, removeBtn);
       testComponentList.appendChild(row);
     }
 
     addTestComponentBtn.addEventListener('click', () => createTestComponent());
-
     generateTestDataBtn.addEventListener('click', () => {
       const sampleCount = Number(testSampleCountInput.value);
       if (!Number.isFinite(sampleCount) || sampleCount < 16) {
@@ -844,6 +1038,7 @@
 
     createTestComponent(100, 86);
     createTestComponent(50, 172);
+    renderTimeSpectrogram(new Array(430).fill(0));
   </script>
 </body>
 </html>
