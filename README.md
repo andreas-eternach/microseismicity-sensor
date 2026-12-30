@@ -37,6 +37,11 @@ The current source code requires geophones to be wired to following digital inpu
 - in a chromium-based browser startup receiver/ble_fft_webapp.html
 - in your browser click on connect
 
+The Pico W firmware in `recorder/ads1115/ble/main copy.py` forces the 3.3 V
+regulator into PWM mode at startup to avoid its power-saving mode. This reduces
+regulator ripple at light loads but increases power consumption. Deploy that
+file as `main.py` on the Pico W.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

@@ -242,6 +242,8 @@ class BleChunkedStream:
 
         self.ble = bluetooth.BLE()
         self.ble.active(True)
+        # Pico W: force the 3.3 V regulator into low-ripple PWM mode.
+        machine.Pin("WL_GPIO1", machine.Pin.OUT, value=1)
         self.ble.irq(self._irq)
 
         # Create GATT service + characteristic
